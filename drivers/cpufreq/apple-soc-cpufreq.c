@@ -456,8 +456,8 @@ static const struct apple_soc_cpufreq_info soc_t8132_info = {
 /*
  * T6030 and T8122 (M3 family) and T6040/T6041 (M4 Pro/Max) use 5-bit PS1
  * state IDs starting at 1 with lazy fast-switch verification and T8112-layout
- * status readback. M3 uses CYC_OVRD CPU PD in cpuidle-apple, so cluster idle
- * parking stays inert there; on T604x the same lazy verification enables it.
+ * status readback. The lazy verification enables cluster idle parking, on M3
+ * from the idle state that cpuidle-apple has for long sleeps.
  */
 static const struct apple_soc_cpufreq_info soc_t6030_info = {
 	.verify_transition = true,

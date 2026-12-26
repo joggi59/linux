@@ -22,8 +22,11 @@
 enum idle_state {
 	STATE_WFI,
 	STATE_PWRDOWN,
+	STATE_PARK,	/* M1 to M3 */
 	STATE_COUNT
 };
+
+static struct cpuidle_driver apple_idle_driver;
 
 asm(
 	".pushsection .cpuidle.text, \"ax\"\n"
@@ -94,9 +97,13 @@ static DEFINE_MUTEX(apple_park_lock);
 DEFINE_STATIC_KEY_FALSE(apple_cpuidle_park_active);
 static DEFINE_PER_CPU(bool, apple_park_pending);
 
-/* WFI, calling the parking hooks around it. */
-static __cpuidle int apple_enter_wfi_park(struct cpuidle_device *dev,
-					  struct cpuidle_driver *drv, int index)
+/*
+ * This CPU is about to idle: calls the @enter hook, unless state @gate is
+ * disabled. Returns its cookie, and in @pops the hooks to give it back to:
+ * apple_park_exit() must reach the same ones even if they are cleared meanwhile.
+ */
+static __cpuidle void *apple_park_enter(struct cpuidle_device *dev, int gate,
+					const struct apple_cpuidle_park_ops **pops)
 {
 	const struct apple_cpuidle_park_ops *ops;
 	void *cookie = NULL;
@@ -105,7 +112,7 @@ static __cpuidle int apple_enter_wfi_park(struct cpuidle_device *dev,
 	/* Pairs with the release in apple_cpuidle_set_park_ops(). */
 	ops = smp_load_acquire(&apple_park_ops);
 	if (ops) {
-		if (!dev->states_usage[STATE_PWRDOWN].disable) {
+		if (!dev->states_usage[gate].disable) {
 			cookie = ops->enter(dev->cpu, READ_ONCE(dev->next_hrtimer),
 					    cpuidle_governor_latency_req(dev->cpu));
 		} else if (__this_cpu_read(apple_park_pending)) {
@@ -118,14 +125,31 @@ static __cpuidle int apple_enter_wfi_park(struct cpuidle_device *dev,
 		__this_cpu_write(apple_park_pending, false);
 	instrumentation_end();
 
-	apple_enter_wfi_rcu(dev, drv, index);
+	*pops = ops;
+	return cookie;
+}
 
+/* This CPU woke up: calls the @exit hook if @enter returned a cookie. */
+static __cpuidle void apple_park_exit(const struct apple_cpuidle_park_ops *ops,
+				      void *cookie)
+{
 	if (cookie) {
 		instrumentation_begin();
 		if (ops->exit(cookie))
 			__this_cpu_write(apple_park_pending, true);
 		instrumentation_end();
 	}
+}
+
+/* WFI, calling the parking hooks around it. */
+static __cpuidle int apple_enter_wfi_park(struct cpuidle_device *dev,
+					  struct cpuidle_driver *drv, int index)
+{
+	const struct apple_cpuidle_park_ops *ops;
+	void *cookie = apple_park_enter(dev, STATE_PWRDOWN, &ops);
+
+	apple_enter_wfi_rcu(dev, drv, index);
+	apple_park_exit(ops, cookie);
 
 	return index;
 }
@@ -163,6 +187,14 @@ void apple_cpuidle_kunit_set_park_pending(bool pending)
 EXPORT_SYMBOL_GPL(apple_cpuidle_kunit_set_park_pending);
 #endif
 
+/* STATE_PARK is of use only with parking hooks. Called with apple_park_lock held. */
+static void apple_cpuidle_update_park_state(void)
+{
+	if (apple_idle_driver.cpumask && apple_idle_driver.state_count > STATE_PARK)
+		cpuidle_driver_state_disabled(&apple_idle_driver, STATE_PARK,
+					      !apple_park_ops);
+}
+
 /**
  * apple_cpuidle_set_park_ops - set the cluster parking hooks
  * @ops: the hooks, see <linux/soc/apple/cpuidle.h>
@@ -177,6 +209,7 @@ int apple_cpuidle_set_park_ops(const struct apple_cpuidle_park_ops *ops)
 	static_branch_enable(&apple_cpuidle_park_active);
 	/* Pairs with the acquire in apple_enter_wfi_park() and idle exit. */
 	smp_store_release(&apple_park_ops, ops);
+	apple_cpuidle_update_park_state();
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_cpuidle_set_park_ops);
@@ -227,6 +260,7 @@ void apple_cpuidle_clear_park_ops(const struct apple_cpuidle_park_ops *ops)
 	if (apple_park_ops != ops)
 		return;
 	WRITE_ONCE(apple_park_ops, NULL);
+	apple_cpuidle_update_park_state();
 	apple_cpuidle_park_sync(cpu_possible_mask);
 	static_branch_disable(&apple_cpuidle_park_active);
 }
@@ -244,8 +278,9 @@ static __cpuidle int apple_enter_idle(struct cpuidle_device *dev, struct cpuidle
 
 	ct_cpuidle_enter();
 
-	switch(index) {
+	switch (index) {
 	case STATE_PWRDOWN:
+	case STATE_PARK:
 		apple_cpu_deep_wfi();
 		break;
 	default:
@@ -255,6 +290,29 @@ static __cpuidle int apple_enter_idle(struct cpuidle_device *dev, struct cpuidle
 
 	ct_cpuidle_exit();
 
+	cpu_pm_exit();
+
+	return index;
+}
+
+/*
+ * CPU PD, calling the parking hooks around it. The s2idle entry is
+ * apple_enter_idle(): cpufreq has already set the slowest state then.
+ */
+static __cpuidle int apple_enter_idle_park(struct cpuidle_device *dev,
+					   struct cpuidle_driver *drv, int index)
+{
+	const struct apple_cpuidle_park_ops *ops;
+	void *cookie;
+
+	if (cpu_pm_enter())
+		return -1;
+
+	cookie = apple_park_enter(dev, index, &ops);
+	ct_cpuidle_enter();
+	apple_cpu_deep_wfi();
+	ct_cpuidle_exit();
+	apple_park_exit(ops, cookie);
 	cpu_pm_exit();
 
 	return index;
@@ -299,6 +357,30 @@ static struct cpuidle_driver apple_idle_driver = {
 			.desc			= "CPU/cluster powered down",
 			.flags			= CPUIDLE_FLAG_RCU_IDLE,
 		},
+		/*
+		 * CPU PD for longer sleeps. Cores in CPU PD leave their cluster
+		 * the performance state it was last asked for, and its voltage;
+		 * a cluster whose cores are all in this state moves to its
+		 * slowest one. That costs two transitions, and the first core
+		 * to wake runs slowly until the second is done, so the state is
+		 * for sleeps of the length that cpufreq parks for at all, see
+		 * APPLE_PARK_MIN_IDLE_NS there. cpufreq knows only the timers;
+		 * the governor also learns from device and IPI wake-ups.
+		 *
+		 * The exit latency adds a transition to that of CPU PD. Unusable
+		 * until a cpufreq driver sets the hooks.
+		 */
+		[STATE_PARK] = {
+			.enter			= apple_enter_idle_park,
+			.enter_s2idle		= apple_enter_idle,
+			.exit_latency		= 80,
+			.target_residency	= 1000,
+			.power_usage            = 0,
+			.name			= "CPU PD+park",
+			.desc			= "CPU off, idle cluster slowed",
+			.flags			= CPUIDLE_FLAG_RCU_IDLE |
+						  CPUIDLE_FLAG_UNUSABLE,
+		},
 	},
 	.safe_state_index = STATE_WFI,
 	.state_count = STATE_COUNT,
@@ -315,6 +397,8 @@ static const char *const apple_cyc_ovrd_machines[] = {
 
 static int apple_cpuidle_probe(struct platform_device *pdev)
 {
+	int ret;
+
 	/*
 	 * CPU PD writes CYC_OVRD, which only M1 to M3 let the OS write. From
 	 * M4 on it is locked and the write is undefined, and WFI already
@@ -338,9 +422,17 @@ static int apple_cpuidle_probe(struct platform_device *pdev)
 		wfi->flags = CPUIDLE_FLAG_RCU_IDLE;
 
 		*park = *wfi;
+		apple_idle_driver.state_count = STATE_PARK;
 	}
 
-	return cpuidle_register(&apple_idle_driver, NULL);
+	ret = cpuidle_register(&apple_idle_driver, NULL);
+	if (ret)
+		return ret;
+
+	/* The hooks may have come first. */
+	guard(mutex)(&apple_park_lock);
+	apple_cpuidle_update_park_state();
+	return 0;
 }
 
 static const struct of_device_id apple_cpuidle_of_match[] = {

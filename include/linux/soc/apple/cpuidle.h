@@ -2,9 +2,10 @@
 /*
  * Apple SoC CPU idle: hooks for cluster performance-state parking
  *
- * From M4 on, cpuidle-apple calls @enter before a CPU idles and, if @enter
- * returned a cookie, @exit with it once the CPU wakes from WFI, both with RCU
- * watching and with interrupts disabled from before @enter until after @exit.
+ * From M4 on in every idle state, and on M1 to M3 in the one for long sleeps,
+ * cpuidle-apple calls @enter before a CPU idles and, if @enter returned a
+ * cookie, @exit with it once the CPU wakes from WFI, both with RCU watching and
+ * with interrupts disabled from before @enter until after @exit.
  * s2idle calls neither. Neither may wait for the hardware.
  *
  * @enter gets the CPU, when its next timer is due (the next tick or hrtimer
