@@ -37,8 +37,16 @@ MUTATIONS: dict[str, tuple[str, str]] = {
         "\treturn !pm_runtime_status_suspended(dev);\n",
     ),
     "ignore-sio-domain": (
-        "return sio_pd && sio_pd == dart_pd;",
-        "return sio_pd && dart_pd;",
+        "\tif (sio_pd == dart_pd)\n",
+        "\tif (true)\n",
+    ),
+    "ignore-sio-parent": (
+        "\t\tif (parent == dart_pd)\n",
+        "\t\tif (false)\n",
+    ),
+    "any-sio-parent": (
+        "\t\tif (parent == dart_pd)\n",
+        "\t\tif (true)\n",
     ),
     "wait-for-shared-sio": (
         "if (dcp_audio_dma_on_sio(dma)) {",
@@ -64,7 +72,7 @@ struct device { bool bound, suspended; int refs; struct device_node *of_node; };
 struct platform_device { struct device dev; };
 struct device_node {
 	const char *compat;
-	struct device_node *remote, *dmas, *iommus, *power_domain;
+	struct device_node *remote, *dmas, *iommus, *power_domain, *power_domain2;
 	int power_cells;
 	struct platform_device *pdev;
 	int refs;
@@ -102,13 +110,14 @@ static bool of_device_is_compatible(struct device_node *np, const char *c)
 }
 static struct device_node *of_parse_phandle(struct device_node *np, const char *prop, int i)
 {
+	if (!strcmp(prop, "power-domains"))
+		return of_node_get(i == 0 ? np->power_domain :
+				   i == 1 ? np->power_domain2 : NULL);
 	assert(i == 0);
 	if (!strcmp(prop, "dmas"))
 		return of_node_get(np->dmas);
-	if (!strcmp(prop, "iommus"))
-		return of_node_get(np->iommus);
-	assert(!strcmp(prop, "power-domains"));
-	return of_node_get(np->power_domain);
+	assert(!strcmp(prop, "iommus"));
+	return of_node_get(np->iommus);
 }
 static int of_property_count_u32_elems(struct device_node *np, const char *prop)
 {
@@ -130,7 +139,8 @@ static bool pm_runtime_status_suspended(struct device *dev) { return dev->suspen
 static struct platform_device admac_pdev, dart_pdev;
 static struct device_node audio = { .compat = "apple,dpaudio" };
 static struct device_node other = { .compat = "apple,dp-phy" };
-static struct device_node admac, dart, ep_audio, ep_other, sio_pd, display_pd;
+static struct device_node admac, dart, ep_audio, ep_other, sio_pd, display_pd, other_pd;
+static struct device_node sio_cpu_pd = { .power_domain = &other_pd, .power_domain2 = &sio_pd };
 static struct device_node sio = {
 	.compat = "apple,sio", .iommus = &dart, .pdev = &admac_pdev,
 	.power_domain = &sio_pd, .power_cells = 1,
@@ -141,6 +151,7 @@ static int balanced(void)
 	return !audio.refs && !other.refs && !admac.refs && !dart.refs &&
 	       !ep_audio.refs && !ep_other.refs &&
 	       !sio.refs && !sio_pd.refs && !display_pd.refs &&
+	       !other_pd.refs && !sio_cpu_pd.refs &&
 	       !admac_pdev.dev.refs && !dart_pdev.dev.refs;
 }
 
@@ -219,6 +230,16 @@ int main(void)
 	FAIL_IF(!balanced());
 	dart.power_domain = NULL;
 	dart.power_cells = 0;
+	FAIL_IF(!dcp_audio_dma_busy(&dcp));
+	FAIL_IF(!balanced());
+
+	/* T6030 and T6031: the DART is in a parent of the SIO's domain. */
+	sio.power_domain = &sio_cpu_pd;
+	dart.power_domain = &sio_pd;
+	dart.power_cells = 1;
+	FAIL_IF(dcp_audio_dma_busy(&dcp));
+	FAIL_IF(!balanced());
+	dart.power_domain = &display_pd;
 	FAIL_IF(!dcp_audio_dma_busy(&dcp));
 	FAIL_IF(!balanced());
 

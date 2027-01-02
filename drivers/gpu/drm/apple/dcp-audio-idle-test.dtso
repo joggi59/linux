@@ -13,6 +13,15 @@
 			#power-domain-cells = <0>;
 		};
 
+		other_pd: other-power {
+			#power-domain-cells = <0>;
+		};
+
+		sio_cpu_pd: sio-cpu-power {
+			#power-domain-cells = <0>;
+			power-domains = <&other_pd>, <&sio_pd>;
+		};
+
 		sio_dart: sio-iommu {
 			#iommu-cells = <1>;
 			power-domains = <&sio_pd>;
@@ -39,6 +48,18 @@
 			compatible = "apple,sio";
 			iommus = <&display_dart 0>;
 			power-domains = <&sio_pd>;
+		};
+
+		sio-cpu {
+			compatible = "apple,sio";
+			iommus = <&sio_dart 0>;
+			power-domains = <&sio_cpu_pd>;
+		};
+
+		split-cpu {
+			compatible = "apple,sio";
+			iommus = <&display_dart 0>;
+			power-domains = <&sio_cpu_pd>;
 		};
 
 		incomplete {

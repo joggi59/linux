@@ -13441,9 +13441,9 @@ static bool dcp_island_dev_busy(struct device *dev)
 
 /*
  * SIO also serves non-display clients and can stay active until system
- * sleep. When its DART shares the SIO power domain, neither loses power
- * with the display. Open audio channels still pin the DCP through
- * ext_idle_audio_users.
+ * sleep. When its DART shares the SIO power domain, or sits in a parent of it
+ * as on T6030 and T6031, neither loses power with the display. Open audio
+ * channels still pin the DCP through ext_idle_audio_users.
  */
 static bool dcp_audio_dma_on_sio(struct device_node *dma)
 {
@@ -13461,7 +13461,20 @@ static bool dcp_audio_dma_on_sio(struct device_node *dma)
 
 	sio_pd = of_parse_phandle(dma, "power-domains", 0);
 	dart_pd = of_parse_phandle(dart, "power-domains", 0);
-	return sio_pd && sio_pd == dart_pd;
+	if (!sio_pd || !dart_pd)
+		return false;
+	if (sio_pd == dart_pd)
+		return true;
+
+	for (int i = 0;; i++) {
+		struct device_node *parent __free(device_node) =
+			of_parse_phandle(sio_pd, "power-domains", i);
+
+		if (!parent)
+			return false;
+		if (parent == dart_pd)
+			return true;
+	}
 }
 
 /*
