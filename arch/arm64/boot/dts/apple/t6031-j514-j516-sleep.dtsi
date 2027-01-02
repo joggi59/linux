@@ -49,6 +49,7 @@
 
 &hpm0 {
 	apple,cable-change-ssps;
+	apple,event-irq-in-sleep;
 	apple,irq-status-update;
 	apple,sleep-ssps;
 	apple,sleep-ssps-rules;
@@ -56,6 +57,7 @@
 
 &hpm1 {
 	apple,cable-change-ssps;
+	apple,event-irq-in-sleep;
 	apple,irq-status-update;
 	apple,sleep-ssps;
 	apple,sleep-ssps-rules;
@@ -63,12 +65,14 @@
 
 &hpm2 {
 	apple,cable-change-ssps;
+	apple,event-irq-in-sleep;
 	apple,irq-status-update;
 	apple,sleep-ssps;
 	apple,sleep-ssps-rules;
 };
 
 &hpm5 {
+	apple,event-irq-in-sleep;
 	apple,irq-status-update;
 	apple,sleep-ssps;
 	apple,sleep-ssps-rules;
