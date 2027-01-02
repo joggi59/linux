@@ -84,7 +84,8 @@ static int dcp_dptx_connect(struct apple_dcp *d, unsigned port)
 static int dcp_dptx_connect_raw(struct apple_dcp *d, unsigned port, void *unused,
                               struct dcp_fabric_session *s, bool cable, bool recovery,
                               bool cold_converter, bool *released_low)
-{ assert(!released_low && !unused && s->id == 1 && cable && !recovery && !cold_converter);
+{ assert(!released_low && !unused && s->id == 1 && cable && !cold_converter);
+  assert(recovery == d->tunnel);
   return dcp_dptx_connect(d, port); }
 static int dcp_dptx_connect_tile(struct apple_dcp *d)
 { assert(!d->hpd_mutex); tiles++; return 0; }
@@ -108,7 +109,7 @@ int main(void)
    struct apple_dcp d = {.sessionless = sessionless, .tunnel = flow == 1,
                         .t8132 = flow == 2, .typec_cable_connected = true,
                         .typec_generation = 1, .dptxport[0].enabled = true};
-   unsigned limit = flow ? 1 : DPTX_RECONNECT_RETRIES;
+   unsigned limit = d.t8132 ? 1 : DPTX_RECONNECT_RETRIES;
    calls = errors = kicks = tiles = 0;
    connect_result = -ETIMEDOUT;
    request(&d);
@@ -140,7 +141,7 @@ int main(void)
     * ends, but no earlier attachment's, and never in a single-try flow.
     */
    for (unsigned old = 0; old < 2; old++) {
-    unsigned late = old || flow ? limit : DPTX_RECONNECT_LATE_WINDOW / DPTX_RECONNECT_DELAY + 1;
+    unsigned late = old || d.t8132 ? limit : DPTX_RECONNECT_LATE_WINDOW / DPTX_RECONNECT_DELAY + 1;
     calls = errors = 0;
     d.typec_late_answer.open = true;
     d.typec_late_answer.generation = d.typec_generation - old;
@@ -1258,6 +1259,7 @@ def poweroff_replug(root):
     poweroff = apple_function(root, 'dcp_poweroff')
     assert poweroff, 'dcp_poweroff'
     crtc_poweroff = apple_function(root, 'dcp_crtc_poweroff') or ''
+    display_gone = apple_function(root, 'dcp_fixed_display_gone') or ''
     keep_dptx = apple_function(root, 'dcp_typec_keep_dptx_on_dpms') or ''
     panel_predicate = apple_function(root, 'dcp_h17g_panel') or ''
     claim = apple_function(root, 'dcp_typec_claim')
@@ -1287,9 +1289,10 @@ typedef uint32_t u32; typedef uint64_t u64;
 struct delayed_work { bool pending; };
 struct completion { int done; };
 struct apple_connector { bool connected; };
-struct dptx_port { bool enabled, connected, available; void *service; };
+struct dptx_port { bool enabled, connected, available, tile_hint; void *service; };
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_27_0 2
+#define DCP_FIRMWARE_V_26_6_DESKTOP 3
 #define DCP_IOMFB_METHODS_H17G 7
 #define DRM_MODE_CONNECTOR_eDP 14
 struct apple_dcp {
@@ -1300,19 +1303,18 @@ struct apple_dcp {
  struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq, swap_watchdog_wq;
  struct completion typec_iomfb_hpd_ready;
  struct dptx_port dptxport[2];
- struct apple_connector *connector;
+ struct apple_connector *connector, *fixed_connector;
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
- bool t6041_dpms, dcp_13_5_dpms, dpms_stop_ok, t6041_ext_idle;
- /* The fixed-HDMI standby hold; these Type-C cases never take it. */
- bool hdmi_off_ready, hdmi_crtc_off;
- int hdmi_off_lock;
+ bool t6041_dpms, dcp_13_5_dpms, dpms_stop_ok, t6041_ext_idle, typec_follow_retiring;
  void *active_typec_route;
  u64 external_crtc_generation, typec_unplugs, crtc_unplugs;
 };
 struct platform_device { struct apple_dcp *data; };
 static struct apple_dcp *platform_get_drvdata(struct platform_device *p) { return p->data; }
+/* No built-in HDMI port in these Type-C cases. */
+static void dcp_hdmi_set_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
 static int poweroffs, dpms_offs, hpd_drops, disconnects, retries, av_disconnects;
 static void cancel_delayed_work_sync(struct delayed_work *w) { w->pending = false; }
 static void cancel_delayed_work(struct delayed_work *w) { w->pending = false; }
@@ -1386,13 +1388,16 @@ static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *d)
 static int gpiod_get_value_cansleep(void *gpio) { return *(int *)gpio; }
 static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *d)
 { return gpiod_get_value_cansleep(d->hdmi_hpd); }
-static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
+static void disconnected_hpd_event(struct apple_connector *connector) { connector->connected = false; }
+static int dcp_dptx_release_locked(struct apple_dcp *d, u32 port) { return dcp_dptx_disconnect(d, port); }
+static void dcp_peer_release_26_6(struct apple_dcp *d) { (void)d; }
+static void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 /* The CRTC turned off, under hpd_mutex, for a display still attached. */
 static void dcp_typec_crtc_turned_off(struct apple_dcp *d)
 { if (d->typec_cable_connected) d->typec_crtc_off = true; }
 /* The T8142 external-display hold is tested on hardware; here it only has to be reached. */
 static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
-''' + panel_predicate + '\n' + keep_dptx + '\n' + crtc_poweroff + '\n' + poweroff + r'''
+''' + panel_predicate + '\n' + keep_dptx + '\n' + display_gone + '\n' + crtc_poweroff + '\n' + poweroff + r'''
 static struct apple_dcp dcp;
 static struct apple_connector connector;
 static struct platform_device pdev = { .data = &dcp };
@@ -1401,7 +1406,7 @@ static void init(u64 released, u64 claimed)
  dcp = (struct apple_dcp){
   .typec_output = true, .typec_cable_connected = true,
   .typec_unplugs = released, .crtc_unplugs = claimed,
-  .connector = &connector,
+  .connector = &connector, .fixed_connector = &connector,
  };
  dcp.dptxport[0].available = dcp.dptxport[0].connected = true;
  dcp.typec_reconnect_wq.pending = true;
@@ -1442,7 +1447,7 @@ int main(void)
  init(4, 4); dcp.fw_compat = DCP_FIRMWARE_V_27_0; dcp_poweroff(&pdev);
  assert(poweroffs == 1 && hpd_drops == 0 && disconnects == 0);
  assert(dcp.dptxport[0].connected && !dcp.typec_reconnect_wq.pending);
- assert(!dcp.typec_crtc_off);
+ assert(dcp.typec_crtc_off);
 
  /* Firmware 27 USB4 tunnels still release DPTX on DPMS off. */
  init(4, 4); dcp.fw_compat = DCP_FIRMWARE_V_27_0; dcp.usb4_output = true; dcp_poweroff(&pdev);
@@ -1482,7 +1487,21 @@ int main(void)
    assert(converter_idles == (hpd == 0));
    assert(watchdog_keeps == (hpd == 0));
    assert(dcp.swap_watchdog_wq.pending == (hpd == 0));
+   assert(connector.connected == (hpd != 0));
   }
+ }
+ /* A Type-C display takes the HDMI display's pipeline, or has it by then: what is there is its own. */
+ for (int taken = 0; taken <= 1; taken++) {
+  int hpd = 0;
+
+  init(0, 0);
+  dcp.typec_output = false;
+  dcp.hdmi_hpd = &hpd;
+  dcp.typec_follow_retiring = !taken;
+  dcp.active_typec_route = taken ? &dcp : NULL;
+  dcp_poweroff(&pdev);
+  assert(poweroffs == 1 && !disconnects);
+  assert(connector.connected && dcp.dptxport[0].connected);
  }
  puts("stale CRTC power-off ownership passed");
  return 0;
@@ -2050,7 +2069,10 @@ def teardown(root):
                 '_atcphy_dwc3_reset_assert', 'atcphy_dwc3_reset_assert', 'atcphy_mux_set'),
         'phy': ('phy_init', 'phy_exit', 'phy_reset', 'phy_power_on', 'phy_power_off'),
         'core': ('dwc3_phy_power_on', 'dwc3_phy_power_off', 'dwc3_phy_exit', 'dwc3_core_exit'),
-        'apple': ('dwc3_apple_syscore', 'dwc3_apple_host_before_core_init', 'dwc3_apple_core_stop', 'dwc3_apple_core_init', 'dwc3_apple_core_start',
+        'apple': ('dwc3_apple_syscore', 'dwc3_apple_host_before_core_init',
+                  'dwc3_apple_reset_deassert', 'dwc3_apple_reset_assert',
+                  'dwc3_apple_pm_runtime_set_active', 'dwc3_apple_restore_pre_core_rpm',
+                  'dwc3_apple_core_stop', 'dwc3_apple_core_init', 'dwc3_apple_core_start',
                   'dwc3_apple_init', 'dwc3_apple_exit', 'dwc3_apple_role_set', 'dwc3_usb_role_switch_set'),
     }
     names['core'] = ('dwc3_phy_power_on', 'dwc3_phy_power_off', 'dwc3_phy_exit',

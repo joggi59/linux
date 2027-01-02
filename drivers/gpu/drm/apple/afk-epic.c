@@ -361,6 +361,11 @@ VISIBLE_IF_KUNIT void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 chann
 		ops = ep->ops;
 	if (!ops)
 		ops = ep->unmatched_ops;
+	if (ops && ops->announce_only) {
+		dev_dbg(ep->dcp->dev, "AFK[ep:%02x]: observed %s on channel %u without OPEN\n",
+			ep->endpoint, service_name, channel);
+		goto free;
+	}
 	if (!ops) {
 		if (!strcmp(service_name, "test-service") ||
 		    !strcmp(service_name, "aop-test") ||
@@ -521,6 +526,10 @@ static void afk_recv_handle_teardown(struct apple_dcp_afkep *ep, u32 channel)
 	afk_remove_service_debugfs(service);
 
 	spin_lock_irqsave(&service->lock, flags);
+	if (!service->fw_closed) {
+		service->fw_closed = true;
+		service->fw_closed_at = ktime_get();
+	}
 	if (service->torndown) {
 		spin_unlock_irqrestore(&service->lock, flags);
 		return;
@@ -1030,6 +1039,20 @@ static bool afk_is_panelav(struct apple_dcp_afkep *ep)
 	       READ_ONCE(ep->dcp->panelav[ep->endpoint - 0x20]) == ep;
 }
 
+/* A service's own report, e.g. a received CEC frame: a service call without a reply. */
+static void afk_v2_report(struct apple_dcp_afkep *ep, const struct afkv2_frame *frame)
+{
+	struct apple_epic_service *service;
+
+	service = afk_service_get(afk_epic_find_service(ep, frame->interface));
+	if (!service)
+		return;
+	if (service->ops->report)
+		service->ops->report(service, frame->type, frame->payload,
+				     frame->payload_size);
+	afk_service_put(service);
+}
+
 static void afk_v2_receive(struct apple_dcp_afkep *ep, u32 channel, u32 type,
 			   const void *data, size_t size)
 {
@@ -1060,6 +1083,8 @@ static void afk_v2_receive(struct apple_dcp_afkep *ep, u32 channel, u32 type,
 			   ep->v27_closed_teardown || ep->j516s_panel_service) &&
 			  afkv2_closed_report(&frame)))
 			afk_recv_handle_teardown(ep, frame.interface);
+		else if (frame.type == EPIC_SUBTYPE_STD_SERVICE)
+			afk_v2_report(ep, &frame);
 		return;
 	}
 	if (afkv2_decode_command(frame.payload, frame.payload_size, &response))

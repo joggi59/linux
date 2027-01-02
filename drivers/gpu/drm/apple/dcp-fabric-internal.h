@@ -7,8 +7,12 @@
 #include <linux/build_bug.h>
 #include <linux/mutex.h>
 #include <linux/stddef.h>
+#include <linux/workqueue.h>
 
 #include "dcp-fabric.h"
+
+/* How long HPD of a powered-off Type-C DP display may stay low before unplugging. */
+#define DCP_TYPEC_OFF_UNPLUG_MS	3000
 
 struct dcp_display_mode;
 struct typec_altmode;
@@ -58,8 +62,21 @@ struct apple_dcp_typec_port {
 	/* Direct DP-alt: the port is in DP mode, routed or not, and its HPD. */
 	bool dp_wanted;
 	bool dp_hpd;
+	/*
+	 * A direct DP-alt sink dropped HPD while its CRTC was powered off
+	 * (DPMS standby): hold off unplug and route teardown for
+	 * DCP_TYPEC_OFF_UNPLUG_MS so a standby HPD bounce does not disconnect
+	 * and reconnect the DPTX link while the CRTC stays off.
+	 */
+	bool dpms_off_unplug_held;
+	bool dpms_off_unplug_paused;
+	unsigned long dpms_off_unplug_deadline;
+	unsigned long dpms_off_unplug_rem;
+	struct delayed_work dpms_off_unplug_wq;
 	/* the wait for a pipeline was logged since the port entered DP mode */
 	bool busy_noted;
+	/* moved for DSC: not again before DSC is seen to be offered, or the cable leaves */
+	bool dsc_moved;
 	/* the wait for the DRM device's registration was logged */
 	bool drm_wait_noted;
 	/* dcp_typec_rebalance_locked()'s plan for the port's two streams */
@@ -157,6 +174,9 @@ struct apple_dcp_typec_route *dcp_typec_port_route(struct apple_dcp_typec_port *
 /* dcp-fabric-route.c */
 bool dcp_typec_keep_order(void);
 void dcp_peer_recall_work(struct work_struct *work);
+void dcp_typec_off_unplug_work(struct work_struct *work);
+void dcp_typec_off_unplug_pause_locked(struct apple_dcp *dcp);
+void dcp_typec_off_unplug_resume_locked(struct apple_dcp *dcp);
 struct apple_dcp_typec_route *dcp_fabric_real_route(struct dcp_fabric_route *route);
 void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port, bool tunnel);
 void dcp_typec_port_attach(struct apple_dcp_typec_port *port);
@@ -164,6 +184,9 @@ void dcp_typec_route_waiting(void);
 struct apple_dcp_typec_route *dcp_typec_rebalance_locked(struct apple_dcp_typec_port *arriving,
 							 unsigned int dpin);
 void dcp_typec_pipeline_freed(void);
+void dcp_typec_dsc_work(struct work_struct *work);
+bool dcp_display_lacks_dsc(struct apple_dcp *dcp);
+bool dcp_typec_dsc_move_locked(struct apple_dcp *hyb);
 bool dcp_t8142_ext(struct apple_dcp *dcp);
 int dcp_typec_route_prepare(struct typec_mux_dev *mux,
 			    struct typec_mux_state *state);

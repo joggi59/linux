@@ -1136,7 +1136,6 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 		return;
 #endif
 	dcp->last_swap_id = id;
-	dcp->have_swap_complete = true;
 	dcp_swap_watchdog_complete(dcp);
 	if (retire) {
 		/* Where a paced rate's next swap is due from (iomfb_pace_hold()). */
@@ -1153,6 +1152,8 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 				iomfb_v27_idle_cache_on_displayed(dcp);
 			if (dcp_v27_blm_settle_supported(dcp))
 				iomfb_v27_blm_on_displayed(dcp);
+		} else if (dcp_v27_blm_settle_supported(dcp)) {
+			iomfb_v27_blm_mark_dirty(dcp);
 		}
 #endif
 	}
@@ -1628,7 +1629,12 @@ static void iomfb_cb_pr_publish(struct apple_dcp *dcp, struct iomfb_property *pr
 			break;
 #endif
 		if (dcp_has_panel(dcp)) {
-			dcp->brightness.nits = prop->value / dcp->brightness.scale;
+			u32 nits = prop->value / dcp->brightness.scale;
+
+			/* Firmware can report the old 420-nit scale above the cap. */
+			if (dcp->brightness.maximum && nits > dcp->brightness.maximum)
+				nits = dcp->brightness.maximum;
+			dcp->brightness.nits = nits;
 			/* notify backlight device of the initial brightness */
 			if (!dcp->brightness.bl_dev && dcp->brightness.maximum > 0)
 				schedule_work(&dcp->bl_register_wq);
@@ -3329,6 +3335,17 @@ int DCP_FW_NAME(iomfb_s2r_power)(struct apple_dcp *dcp, bool on, bool named_call
 	struct dcp_wait_cookie *cookie;
 	unsigned long left;
 
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	/*
+	 * Re-upload parsed PRC calibration before DCP_S2R_A352_PRC / A473(1) so
+	 * every v27 power-on path (including T6041 DPMS/S2R wakes through
+	 * dcp_t6041_display_poweron()) restores LUTs after a warm restart
+	 * instead of falling through to A352(114, 0).
+	 */
+	if (on && READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
+		dcp_v27_upload_prc_cal_locked(dcp, true);
+#endif
+
 	cookie = kzalloc_obj(*cookie);
 	if (!cookie)
 		return -ENOMEM;
@@ -3847,7 +3864,6 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	struct apple_connector *connector = dcp->connector;
 	/* sampled before complete_all() lets dcp_poweron() clear it */
 	bool poweron_hpd = READ_ONCE(dcp->typec_poweron_hpd);
-	bool hdmi_replug = false;
 	unsigned int action;
 
 	/* DCP issues hotplug_gated callbacks after SetPowerState() calls on
@@ -3879,25 +3895,14 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		return;
 	}
 	/*
-	 * The fixed HDMI output with its CRTC off: the display goes to standby, and some drop
-	 * HPD for about a second as they do. Reported, that unplug and the replug after it make
-	 * the desktop light the returning display, which then turns it off again, over and over.
-	 * Keep the connector as it is; dcp_poweron() connects the link again, and HPD still low
-	 * after DCP_HDMI_OFF_UNPLUG_MS is reported as the unplug (dcp_hdmi_off_unplug_work()).
-	 * A repeated unplug callback keeps the first one's deadline, so a display that keeps
-	 * reporting the unplug cannot postpone it; HPD coming back ends that hold, and the next
-	 * unplug starts its own.
+	 * The fixed HDMI output with its CRTC off, and a display in standby: ahead of
+	 * everything below, which is for a display that is in use.
 	 */
-	if (!(*connected) && READ_ONCE(dcp->hdmi_crtc_off)) {
+	if (!(*connected) && !READ_ONCE(dcp->mode_state.crtc_on) && dcp_hdmi_hold_unplug(dcp)) {
 		dev_dbg(dcp->dev, "cb_hotplug() holding unplug of powered-off HDMI output\n");
-		dcp_mode_invalidate(&dcp->mode_state);
 		schedule_work(&dcp->vblank_wq);
-		queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
-				   msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
 		return;
 	}
-	if (*connected && READ_ONCE(dcp->hdmi_crtc_off))
-		cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
 	/* The firmware shuts a desktop external pipe down with its display. */
 	if (!(*connected) && !dcp->main_display &&
 	    dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external)
@@ -3921,18 +3926,13 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
-	/*
-	 * DCP lost the fixed HDMI display after its converter's power-up HPD
-	 * blink: report the unplug only if HPD stays low, see struct
-	 * dcp_hdmi_blink. Its replug then retrains the mode.
-	 */
+	/* DCP lost the fixed HDMI display after its converter's power-up HPD blink. */
 	if (!(*connected) && dcp_hdmi_hold_unplug(dcp)) {
-		dcp_mode_invalidate(&dcp->mode_state);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
 	if (*connected)
-		hdmi_replug = dcp_hdmi_replugged(dcp);
+		dcp_hdmi_replugged(dcp);
 	/* The firmware acted on a display change (dcp_typec_fw_display()). */
 	dcp_typec_fw_hotplug(dcp, !!(*connected));
 	if (dcp_is_typec_output(dcp) && *connected && dcp->nr_modes)
@@ -3973,9 +3973,6 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		dcp->swap_watchdog_retrains = 0;
 		action |= DCP_HOTPLUG_NOTIFY;
 	}
-	/* The connector stayed connected through the held unplug. */
-	if (hdmi_replug)
-		action |= DCP_HOTPLUG_NOTIFY;
 	dcp_handle_hotplug_actions(dcp, action);
 	/* Fresh modes and positive firmware HPD, not lane-count negotiation,
 	 * make IOMFB ready for the resume modeset. */
@@ -4135,19 +4132,16 @@ static u32 dcpep_cb_set_tiling_state_v26_6(struct apple_dcp *dcp,
 
 static u8 dcpep_cb_create_backlight_service(struct apple_dcp *dcp)
 {
-#if DCP_FW_H17(DCP_FW_VER)
 	/*
-	 * H17P asks during start_ios_gated, before any mode is known, but
-	 * dcp_has_panel() only becomes true once the panel dimensions have been
-	 * parsed.  An internal panel always has a backlight, so answer for the
-	 * connector; answering false makes the firmware report that it could
-	 * not find the backlight service.
+	 * Firmware asks during start_ios_gated. On J313 the panel node is
+	 * read first, so width_mm is already set and dcp_has_panel() is
+	 * already true. Answering eDP as well does not change this return
+	 * value. DCP 13.5 still logs that it could not find the backlight
+	 * service, and writes still apply only after a modeset.
+	 * External displays are not eDP.
 	 */
 	return dcp_has_panel(dcp) ||
 	       dcp->connector_type == DRM_MODE_CONNECTOR_eDP;
-#else
-	return dcp_has_panel(dcp);
-#endif
 }
 
 TRAMPOLINE_VOID(trampoline_nop, dcpep_cb_nop);
@@ -5961,7 +5955,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	req->swap.swap_completed = req->swap.swap_enabled;
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode, in->primary_only, primary_fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode, in->primary_only,
+				 color_mgmt_changed, in->primary_subzone_damage,
+				 in->primary_damage_px, in->v27_blm_dirty_gen,
+				 primary_fb, req);
 #endif
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -5999,6 +5996,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 							 dcp->brightness.maximum,
 							 true);
 			dcp_backlight_presented(dcp, nits_q16);
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+			iomfb_v27_blm_clear_pending_skip(dcp);
+#endif
 		}
 #elif DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
 		/*
@@ -6075,7 +6075,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc,
 {
 	struct iomfb_atomic_input *in = &dcp->iomfb.flush_input;
 
-	if (iomfb_atomic_input_get(in, crtc, commit)) {
+	if (iomfb_atomic_input_get(dcp, in, crtc, commit)) {
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		iomfb_v27_blm_mark_dirty(dcp);
+#endif
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}

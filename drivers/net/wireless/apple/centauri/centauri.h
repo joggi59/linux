@@ -111,6 +111,15 @@ struct centauri {
 	u32 saved_memswap[3];
 };
 
+/*
+ * The execution stage. All ones, without a read, behind a port that its host has given up: a
+ * read may hang there.
+ */
+static inline u32 centauri_stage(struct centauri *c)
+{
+	return pci_dev_is_disconnected(c->pdev) ? U32_MAX : readl(c->bar + 0x8000);
+}
+
 extern const struct centauri_board centauri_boards[];	/* ends with an empty entry */
 
 const struct centauri_board *centauri_board_lookup(void);
@@ -119,6 +128,7 @@ bool centauri_warm_reset_described(struct centauri *c);
 int centauri_start_ipc(struct centauri *c);
 void centauri_save_crash(struct centauri *c);
 bool centauri_beta_running(struct centauri *c);
+bool centauri_beta_unowned(struct centauri *c);
 bool centauri_stop_dma(struct pci_dev *pdev);
 void centauri_sync_irqs(struct centauri *c);
 bool centauri_stop_ipc(struct centauri *c);
@@ -138,5 +148,11 @@ bool centauri_wifi_wowlan_sleeping(struct centauri *c);
 bool centauri_wifi_wowlan_event_pending(struct centauri *c);
 void centauri_wifi_kick(struct centauri *c);
 bool centauri_wifi_stalled(struct centauri *c);
+bool centauri_can_restart(struct centauri *c);
 void centauri_recovery_request(struct centauri *c, const char *why);
+
+#if IS_ENABLED(CONFIG_APPLE_CENTAURI_KUNIT_TEST)
+struct kunit;
+struct centauri_ipc *centauri_test_ipc(struct kunit *test, void __iomem *beta_bar);
+#endif
 #endif

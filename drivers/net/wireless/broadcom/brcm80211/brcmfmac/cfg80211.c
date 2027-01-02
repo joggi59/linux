@@ -115,8 +115,9 @@
  * never prevent entering or staying in the quiet tier):
  *
  *  - Quiet (<= 8 unicast fps for 3 consecutive 1 s samples): 50 ms, DTIM=1.
- *    Idle chatter (NTP, VPN keepalives, 1 Hz pings) and LAN broadcasts stay here.
- *  - Interactive (woken immediately by >= 2 unicast TX within 250 ms, or
+ *    Idle chatter (NTP, VPN/Tailscale keepalives, DNS/connectivity probes)
+ *    and LAN broadcasts stay here.
+ *  - Interactive (woken immediately by >= 5 unicast TX within 250 ms, or
  *    9..250 unicast fps, or holding across pauses shorter than 3 s): 200 ms.
  *  - Bulk (> 250 unicast fps): 2000 ms, preserving full LAN/WAN bulk throughput.
  *
@@ -131,6 +132,7 @@
 #define BRCMF_PS_NAP_IDLE_TICKS		3
 #define BRCMF_PS_NAP_BUSY_TIMEOUT_MS	200
 #define BRCMF_PS_NAP_KICK_WINDOW	(HZ / 4)
+#define BRCMF_PS_NAP_KICK_TX_COUNT	5
 #define BRCMF_PS_NAP_SAMPLE_MS		1000
 #define BRCMF_RXCHAIN_PS_QUIET_TIME	15
 #define BRCMF_RXCHAIN_PS_PPS		10
@@ -3543,13 +3545,17 @@ brcmf_cfg80211_get_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct key_params params;
-	struct brcmf_if *ifp = netdev_priv(wdev->netdev);
-	struct brcmf_cfg80211_profile *profile = &ifp->vif->profile;
 	struct brcmf_pub *drvr = cfg->pub;
 	struct brcmf_cfg80211_security *sec;
+	struct brcmf_if *ifp;
 	s32 wsec;
 	s32 err = 0;
 
+	/* A P2P device has no network interface and no keys */
+	if (!wdev->netdev)
+		return -EOPNOTSUPP;
+
+	ifp = netdev_priv(wdev->netdev);
 	brcmf_dbg(TRACE, "Enter\n");
 	brcmf_dbg(CONN, "key index (%d)\n", key_idx);
 	if (!check_vif_up(ifp->vif))
@@ -3565,7 +3571,7 @@ brcmf_cfg80211_get_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 		goto done;
 	}
 	if (wsec & WEP_ENABLED) {
-		sec = &profile->sec;
+		sec = &ifp->vif->profile.sec;
 		if (sec->cipher_pairwise & WLAN_CIPHER_SUITE_WEP40) {
 			params.cipher = WLAN_CIPHER_SUITE_WEP40;
 			brcmf_dbg(CONN, "WLAN_CIPHER_SUITE_WEP40\n");
@@ -3970,9 +3976,13 @@ brcmf_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct brcmf_if *ifp = netdev_priv(wdev->netdev);
 	struct brcmf_pub *drvr = cfg->pub;
+	u32 count;
 	s32 err;
 
 	brcmf_dbg(TRACE, "Enter, idx %d\n", idx);
+
+	if (idx < 0)
+		return -EINVAL;
 
 	if (idx == 0) {
 		cfg->assoclist.count = cpu_to_le32(BRCMF_MAX_ASSOCLIST);
@@ -3990,8 +4000,16 @@ brcmf_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 			cfg->assoclist.count = 0;
 			return -EOPNOTSUPP;
 		}
+		count = le32_to_cpu(cfg->assoclist.count);
+		if (count > BRCMF_MAX_ASSOCLIST) {
+			bphy_err(drvr, "Invalid assoclist count %u (max %u)\n",
+				 count, BRCMF_MAX_ASSOCLIST);
+			cfg->assoclist.count = cpu_to_le32(BRCMF_MAX_ASSOCLIST);
+		}
 	}
-	if (idx < le32_to_cpu(cfg->assoclist.count)) {
+	count = min_t(u32, le32_to_cpu(cfg->assoclist.count),
+		      BRCMF_MAX_ASSOCLIST);
+	if (idx < count) {
 		memcpy(mac, cfg->assoclist.mac[idx], ETH_ALEN);
 		return brcmf_cfg80211_get_station(wiphy, wdev,
 						  mac, sinfo);
@@ -4010,6 +4028,7 @@ static void brcmf_ps_nap_clear_kick(struct brcmf_cfg80211_info *cfg,
 	WRITE_ONCE(cfg->ps_nap.napping, false);
 	cfg->ps_nap.kicked = false;
 	cfg->ps_nap.last_tx = 0;
+	cfg->ps_nap.kick_tx_count = 0;
 	spin_unlock_irqrestore(&cfg->ps_nap.kick_lock, flags);
 }
 
@@ -4022,8 +4041,9 @@ static unsigned long brcmf_ps_nap_frames(struct brcmf_cfg80211_info *cfg)
 /*
  * Fast-wake hint from the primary station TX path. Records the unicast TX
  * frame and, while in the quiet tier, pulls the sampler forward immediately
- * on two unicast TX frames within BRCMF_PS_NAP_KICK_WINDOW without waking on
- * lone 1 Hz background keepalives.
+ * once BRCMF_PS_NAP_KICK_TX_COUNT unicast TX frames land within
+ * BRCMF_PS_NAP_KICK_WINDOW of the burst start without waking on small
+ * background keepalive or connectivity-probe bursts.
  */
 void brcmf_ps_nap_tx_kick(struct brcmf_cfg80211_info *cfg)
 {
@@ -4041,13 +4061,18 @@ void brcmf_ps_nap_tx_kick(struct brcmf_cfg80211_info *cfg)
 		now = jiffies ?: 1;
 		if (cfg->ps_nap.last_tx &&
 		    now - cfg->ps_nap.last_tx <= BRCMF_PS_NAP_KICK_WINDOW) {
-			WRITE_ONCE(cfg->ps_nap.napping, false);
-			cfg->ps_nap.kicked = true;
-			cfg->ps_nap.last_tx = 0;
-			mod_delayed_work(system_power_efficient_wq,
-					 &cfg->ps_nap.work, 0);
+			if (++cfg->ps_nap.kick_tx_count >=
+			    BRCMF_PS_NAP_KICK_TX_COUNT) {
+				WRITE_ONCE(cfg->ps_nap.napping, false);
+				cfg->ps_nap.kicked = true;
+				cfg->ps_nap.last_tx = 0;
+				cfg->ps_nap.kick_tx_count = 0;
+				mod_delayed_work(system_power_efficient_wq,
+						 &cfg->ps_nap.work, 0);
+			}
 		} else {
 			cfg->ps_nap.last_tx = now;
+			cfg->ps_nap.kick_tx_count = 1;
 		}
 	}
 	spin_unlock_irqrestore(&cfg->ps_nap.kick_lock, flags);
@@ -4066,6 +4091,7 @@ static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
 	cfg->ps_nap.paused = false;
 	cfg->ps_nap.kicked = false;
 	cfg->ps_nap.last_tx = 0;
+	cfg->ps_nap.kick_tx_count = 0;
 	WRITE_ONCE(cfg->ps_nap.napping, want_nap);
 	queue_delayed_work(system_power_efficient_wq, &cfg->ps_nap.work,
 			   msecs_to_jiffies(BRCMF_PS_NAP_SAMPLE_MS));
@@ -4195,7 +4221,7 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 	/*
 	 * Re-enable TX fast-wake kicks only when we actually want the quiet
 	 * tier; if raising to 200/2000 ms transiently failed, let the 1 Hz
-	 * sampler retry instead of hammering firmware on every TX pair.
+	 * sampler retry instead of hammering firmware on every TX burst.
 	 */
 	want_nap = want_ret == BRCMF_PS_NAP_TIMEOUT_MS &&
 		   cfg->ps_nap.applied_ret_ms == BRCMF_PS_NAP_TIMEOUT_MS;
@@ -4204,6 +4230,7 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 		WRITE_ONCE(cfg->ps_nap.napping, false);
 		cfg->ps_nap.kicked = false;
 		cfg->ps_nap.last_tx = 0;
+		cfg->ps_nap.kick_tx_count = 0;
 	} else {
 		requeue_now = cfg->ps_nap.kicked;
 		if (want_nap && !requeue_now) {
@@ -4211,6 +4238,7 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 		} else {
 			WRITE_ONCE(cfg->ps_nap.napping, false);
 			cfg->ps_nap.last_tx = 0;
+			cfg->ps_nap.kick_tx_count = 0;
 		}
 		if (requeue_now)
 			mod_delayed_work(system_power_efficient_wq,
@@ -4574,6 +4602,42 @@ static s32 brcmf_inform_bss(struct brcmf_cfg80211_info *cfg)
 	return err;
 }
 
+static struct ieee80211_channel *
+brcmf_chanspec_to_channel(struct wiphy *wiphy, const struct brcmu_chan *ch,
+			  __le16 raw_chspec, u32 *freq_out)
+{
+	struct ieee80211_supported_band *band;
+	int freq;
+
+	if (ch->band == BRCMU_CHAN_BAND_2G)
+		band = wiphy->bands[NL80211_BAND_2GHZ];
+	else if (ch->band == BRCMU_CHAN_BAND_5G)
+		band = wiphy->bands[NL80211_BAND_5GHZ];
+	else if (ch->band == BRCMU_CHAN_BAND_6G)
+		band = wiphy->bands[NL80211_BAND_6GHZ];
+	else
+		band = NULL;
+
+	if (!band) {
+		brcmf_err("Unsupported band %d for channel %d (chanspec %04x)\n",
+			  ch->band, ch->control_ch_num, le16_to_cpu(raw_chspec));
+		return NULL;
+	}
+
+	freq = ieee80211_channel_to_frequency(ch->control_ch_num, band->band);
+	if (freq == 0) {
+		brcmf_err("Invalid frequency %d returned for channel %d, band %d. chanspec was %04x\n",
+			  freq, ch->control_ch_num, ch->band,
+			  le16_to_cpu(raw_chspec));
+		return NULL;
+	}
+
+	if (freq_out)
+		*freq_out = freq;
+
+	return ieee80211_get_channel(wiphy, freq);
+}
+
 static s32 brcmf_inform_ibss(struct brcmf_cfg80211_info *cfg,
 			     struct net_device *ndev, const u8 *bssid)
 {
@@ -4581,7 +4645,6 @@ static s32 brcmf_inform_ibss(struct brcmf_cfg80211_info *cfg,
 	struct brcmf_pub *drvr = cfg->pub;
 	struct ieee80211_channel *notify_channel;
 	struct brcmf_bss_info_le *bi = NULL;
-	struct ieee80211_supported_band *band;
 	struct cfg80211_bss *bss;
 	struct brcmu_chan ch;
 	u8 *buf = NULL;
@@ -4619,22 +4682,14 @@ static s32 brcmf_inform_ibss(struct brcmf_cfg80211_info *cfg,
 	ch.chspec = le16_to_cpu(bi->chanspec);
 	cfg->d11inf.decchspec(&ch);
 
-	if (ch.band == BRCMU_CHAN_BAND_2G)
-		band = wiphy->bands[NL80211_BAND_2GHZ];
-	else if (ch.band == BRCMU_CHAN_BAND_5G)
-		band = wiphy->bands[NL80211_BAND_5GHZ];
-	else
-		band = wiphy->bands[NL80211_BAND_6GHZ];
-
-	freq = ieee80211_channel_to_frequency(ch.control_ch_num, band->band);
-	if (freq == 0) {
-		brcmf_err("Invalid frequency %d returned for channel %d, band %d. chanspec was %04x\n",
-			  freq, ch.control_ch_num, ch.band, bi->chanspec);
+	notify_channel = brcmf_chanspec_to_channel(wiphy, &ch, bi->chanspec,
+						   &freq);
+	if (!notify_channel) {
+		err = -EINVAL;
 		goto cleanup;
 	}
 
 	cfg->channel = freq;
-	notify_channel = ieee80211_get_channel(wiphy, freq);
 
 	notify_capability = le16_to_cpu(bi->capability);
 	notify_interval = le16_to_cpu(bi->beacon_period);
@@ -5714,6 +5769,31 @@ static int brcmf_restore_lpas(struct brcmf_cfg80211_info *cfg,
 	return ret;
 }
 
+/*
+ * Whether a join or a roam still waits for its handshake. An event that is not
+ * handled yet may be the one that tells, so that counts as waiting too.
+ */
+static bool brcmf_lpas_handshake_pending(struct brcmf_cfg80211_info *cfg)
+{
+	struct brcmf_cfg80211_profile *profile;
+	struct brcmf_cfg80211_vif *vif;
+
+	if (!brcmf_fweh_idle(cfg->pub))
+		return true;
+	list_for_each_entry(vif, &cfg->vif_list, list) {
+		profile = &vif->profile;
+		if (test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state) ||
+		    profile->roam_unkeyed)
+			return true;
+		/* A roam brings its link up before it is reported. */
+		if (test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state) &&
+		    !is_zero_ether_addr(profile->link_bssid) &&
+		    !ether_addr_equal(profile->link_bssid, profile->bssid))
+			return true;
+	}
+	return false;
+}
+
 static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 				struct brcmf_if *ifp,
 				struct cfg80211_wowlan *trig)
@@ -5727,6 +5807,7 @@ static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 	bool events_changed = false;
 	bool pm_changed = false;
 	bool lpas_attempted = false;
+	bool handshake;
 	__be32 ip4[BRCMF_LPAS_MAX_IP4];
 	int n_ip4, err;
 
@@ -5770,7 +5851,8 @@ static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 		goto fail;
 	/*
 	 * Every event the firmware sends during the sleep is an interrupt and
-	 * so a wake: keep only the link loss and supplicant events.
+	 * so a wake: keep only the link loss events, and below the supplicant
+	 * event if it is still needed.
 	 */
 	err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len, BRCMF_E_LINK);
 	if (err)
@@ -5785,10 +5867,6 @@ static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 		goto fail;
 	err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
 					  BRCMF_E_DISASSOC_IND);
-	if (err)
-		goto fail;
-	err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
-					  BRCMF_E_PSK_SUP);
 	if (err)
 		goto fail;
 
@@ -5828,10 +5906,34 @@ static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 	if (err)
 		goto rollback;
 	nolinkup_changed = true;
+
+	/*
+	 * A join or a roam that still waits for its handshake needs the
+	 * supplicant event. Otherwise it only says that the firmware renewed
+	 * its keys, and must not wake the host.
+	 */
+	handshake = brcmf_lpas_handshake_pending(cfg);
+	if (handshake) {
+		err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
+						  BRCMF_E_PSK_SUP);
+		if (err)
+			goto rollback;
+	}
 	err = brcmf_lpas_eventmask_set(ifp, sleep_mask, mask_len);
 	if (err)
 		goto rollback;
 	events_changed = true;
+
+	/* A roam may have started before the firmware took the new mask. */
+	if (!handshake && brcmf_lpas_handshake_pending(cfg)) {
+		err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
+						  BRCMF_E_PSK_SUP);
+		if (err)
+			goto rollback;
+		err = brcmf_lpas_eventmask_set(ifp, sleep_mask, mask_len);
+		if (err)
+			goto rollback;
+	}
 
 	wowl->lpas_event_mask = saved_mask;
 	wowl->lpas_event_mask_len = mask_len;
@@ -5998,6 +6100,12 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 					    brcmf_notify_sched_scan_results);
 			cfg->wowl.nd_enabled = false;
 		}
+		/*
+		 * The commands above fail silently when the device was lost in
+		 * the sleep. Report it, so that cfg80211 closes the interfaces.
+		 */
+		if (cfg->pub->bus_if->state != BRCMF_BUS_UP)
+			err = -ENODEV;
 	} else if (ifp->vif &&
 		   ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION &&
 		   test_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state)) {
@@ -6235,6 +6343,20 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 	/* Still suspended from before a dark wake; keep firmware untouched. */
 	if (cfg->pub->bus_if->dark_held)
 		goto exit;
+
+	/*
+	 * A failed resume can leave the bus down while the wiphy stays
+	 * registered. Refuse WoWLAN so cfg80211 tears down associations, then
+	 * skip firmware commands on the non-WoWLAN pass.
+	 */
+	if (cfg->pub->bus_if->state != BRCMF_BUS_UP) {
+		brcmf_bus_wowl_config(cfg->pub->bus_if, false);
+		if (wowl) {
+			cfg->scan_status = 0;
+			return 1;
+		}
+		goto exit;
+	}
 
 	/* if the primary net_device is not READY there is nothing
 	 * we can do but pray resume goes smoothly.
@@ -8732,12 +8854,10 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 	struct brcmf_cfg80211_connect_info *conn_info = cfg_to_conn(cfg);
 	struct wiphy *wiphy = cfg_to_wiphy(cfg);
 	struct ieee80211_channel *notify_channel = NULL;
-	struct ieee80211_supported_band *band;
 	struct brcmf_bss_info_le *bi;
 	struct brcmu_chan ch;
 	struct cfg80211_roam_info roam_info = {};
 	bool authorized = false;
-	u32 freq;
 	s32 err = 0;
 	u8 *buf;
 
@@ -8774,20 +8894,8 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 	ch.chspec = le16_to_cpu(bi->chanspec);
 	cfg->d11inf.decchspec(&ch);
 
-	if (ch.band == BRCMU_CHAN_BAND_2G)
-		band = wiphy->bands[NL80211_BAND_2GHZ];
-	else if (ch.band == BRCMU_CHAN_BAND_5G)
-		band = wiphy->bands[NL80211_BAND_5GHZ];
-	else
-		band = wiphy->bands[NL80211_BAND_6GHZ];
-
-	freq = ieee80211_channel_to_frequency(ch.control_ch_num, band->band);
-	if (freq == 0) {
-		brcmf_err("Invalid frequency %d returned for channel %d, band %d. chanspec was %04x\n",
-			  freq, ch.control_ch_num, ch.band, bi->chanspec);
-		goto done;
-	}
-	notify_channel = ieee80211_get_channel(wiphy, freq);
+	notify_channel = brcmf_chanspec_to_channel(wiphy, &ch, bi->chanspec,
+						   NULL);
 
 done:
 	kfree(buf);
@@ -10959,70 +11067,52 @@ static s32 brcmf_translate_country_code(struct brcmf_pub *drvr, char alpha2[2],
 	return 0;
 }
 
+static int brcmf_obss_parse_val(char **buf, const char *delim,
+				unsigned int skip, u32 *val)
+{
+	char *token = NULL;
+	unsigned int i;
+
+	for (i = 0; i < skip; i++) {
+		token = strsep(buf, delim);
+		if (!token)
+			return -EINVAL;
+	}
+	if (!token)
+		return -EINVAL;
+
+	return kstrtou32(token, 10, val);
+}
+
 static int
 brcmf_parse_dump_obss(char *buf, struct brcmf_dump_survey *survey)
 {
-	int i;
 	char *token;
-	char delim[] = "\n ";
-	unsigned long val;
+	static const char delim[] = "\n ";
 	int err = 0;
 
 	token = strsep(&buf, delim);
 	while (token) {
-		if (!strcmp(token, "OBSS")) {
-			for (i = 0; i < OBSS_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->obss = val;
-		}
-
-		if (!strcmp(token, "IBSS")) {
-			for (i = 0; i < IBSS_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->ibss = val;
-		}
-
-		if (!strcmp(token, "TXDur")) {
-			for (i = 0; i < TX_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->tx = val;
-		}
-
-		if (!strcmp(token, "Category")) {
-			for (i = 0; i < CTG_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->no_ctg = val;
-		}
-
-		if (!strcmp(token, "Packet")) {
-			for (i = 0; i < PKT_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->no_pckt = val;
-		}
-
-		if (!strcmp(token, "Opp(time):")) {
-			for (i = 0; i < IDLE_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->idle = val;
-		}
+		if (!strcmp(token, "OBSS"))
+			err = brcmf_obss_parse_val(&buf, delim, OBSS_TOKEN_IDX,
+						   &survey->obss);
+		else if (!strcmp(token, "IBSS"))
+			err = brcmf_obss_parse_val(&buf, delim, IBSS_TOKEN_IDX,
+						   &survey->ibss);
+		else if (!strcmp(token, "TXDur"))
+			err = brcmf_obss_parse_val(&buf, delim, TX_TOKEN_IDX,
+						   &survey->tx);
+		else if (!strcmp(token, "Category"))
+			err = brcmf_obss_parse_val(&buf, delim, CTG_TOKEN_IDX,
+						   &survey->no_ctg);
+		else if (!strcmp(token, "Packet"))
+			err = brcmf_obss_parse_val(&buf, delim, PKT_TOKEN_IDX,
+						   &survey->no_pckt);
+		else if (!strcmp(token, "Opp(time):"))
+			err = brcmf_obss_parse_val(&buf, delim, IDLE_TOKEN_IDX,
+						   &survey->idle);
+		if (err)
+			break;
 
 		token = strsep(&buf, delim);
 	}
@@ -11050,10 +11140,12 @@ brcmf_dump_obss(struct brcmf_if *ifp, struct cca_msrmnt_query req,
 		err = -EINVAL;
 		goto exit;
 	}
+	/* Firmware replies are not guaranteed to include a trailing NUL. */
+	buf[BRCMF_DCMD_MEDLEN - 1] = '\0';
 	results = (struct cca_stats_n_flags *)(buf);
 
 	if (req.msrmnt_query)
-		brcmf_parse_dump_obss(results->buf, survey);
+		err = brcmf_parse_dump_obss(results->buf, survey);
 
 exit:
 	kfree(buf);
@@ -12105,6 +12197,280 @@ static void brcmf_alloc_ie_with_ssid_test(struct kunit *test)
 	kfree(patched);
 }
 
+static void brcmf_get_key_no_netdev_test(struct kunit *test)
+{
+	struct wireless_dev wdev = { .iftype = NL80211_IFTYPE_P2P_DEVICE };
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_pub *drvr;
+	struct wiphy *wiphy;
+
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	drvr = wiphy_priv(wiphy);
+	drvr->config = cfg;
+	cfg->pub = drvr;
+
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_get_key(wiphy, &wdev, -1, 0,
+					       NL80211_KEYTYPE_GROUP, NULL,
+					       NULL, NULL),
+			-EOPNOTSUPP);
+}
+
+struct brcmf_fw_bounds_dcmd_ctx {
+	int mode;
+	u32 assoc_count;
+	int get_sta_calls;
+};
+
+static int brcmf_fw_bounds_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+				      uint cmd, void *buf, uint len, int *fwerr)
+{
+	struct brcmf_fw_bounds_dcmd_ctx *dctx = drvr->proto->pd;
+
+	*fwerr = 0;
+	if (dctx->mode == 1) {
+		/* Non-NUL-terminated full buffer ending in truncated "OBSS". */
+		memset(buf, 'A', len);
+		if (len >= BRCMF_DCMD_MEDLEN)
+			memcpy((u8 *)buf + BRCMF_DCMD_MEDLEN - 8, " OBSS 12", 8);
+		return 0;
+	}
+	if (dctx->mode == 2 && cmd == BRCMF_C_GET_ASSOCLIST) {
+		struct brcmf_assoclist_le *list = buf;
+
+		list->count = cpu_to_le32(dctx->assoc_count);
+		return 0;
+	}
+	dctx->get_sta_calls++;
+	return -EIO;
+}
+
+static void brcmf_parse_dump_obss_bounds_test(struct kunit *test)
+{
+	static const char * const truncated[] = {
+		"OBSS",
+		"OBSS 1 2 3",
+		"IBSS 1 2",
+		"TXDur 1",
+		"Category 1 2 3",
+		"Packet",
+		"Opp(time): 1 2",
+		"OBSS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 badnum",
+	};
+	static const char valid_obss[] =
+		"OBSS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 101\n"
+		"IBSS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 202\n"
+		"TXDur 1 2 3 4 5 6 7 8 9 10 11 12 13 303\n"
+		"Category 1 2 3 4 5 6 7 8 9 10 11 12 404\n"
+		"Packet 1 2 3 4 5 6 7 8 9 10 11 12 13 14 505\n"
+		"Opp(time): 1 2 3 4 5 6 7 8 9 10 11 606\n";
+	struct brcmf_dump_survey survey;
+	struct brcmf_fw_bounds_dcmd_ctx *dctx;
+	struct brcmf_proto *proto;
+	struct brcmf_bus *bus_if;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+	struct cca_msrmnt_query req = { .msrmnt_query = 1, .time_req = 80 };
+	char *buf;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(truncated); i++) {
+		buf = kunit_kzalloc(test, strlen(truncated[i]) + 1, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, buf);
+		memcpy(buf, truncated[i], strlen(truncated[i]) + 1);
+		memset(&survey, 0, sizeof(survey));
+		KUNIT_EXPECT_EQ(test, brcmf_parse_dump_obss(buf, &survey), -EINVAL);
+	}
+
+	buf = kunit_kzalloc(test, sizeof(valid_obss), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	memcpy(buf, valid_obss, sizeof(valid_obss));
+	memset(&survey, 0, sizeof(survey));
+	KUNIT_EXPECT_EQ(test, brcmf_parse_dump_obss(buf, &survey), 0);
+	KUNIT_EXPECT_EQ(test, survey.obss, 101U);
+	KUNIT_EXPECT_EQ(test, survey.ibss, 202U);
+	KUNIT_EXPECT_EQ(test, survey.tx, 303U);
+	KUNIT_EXPECT_EQ(test, survey.no_ctg, 404U);
+	KUNIT_EXPECT_EQ(test, survey.no_pckt, 505U);
+	KUNIT_EXPECT_EQ(test, survey.idle, 606U);
+
+	/*
+	 * brcmf_dump_obss() must force NUL-termination of the full firmware
+	 * buffer and propagate parse errors rather than discarding them.
+	 */
+	dctx = kunit_kzalloc(test, sizeof(*dctx), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	bus_if = kunit_kzalloc(test, sizeof(*bus_if), GFP_KERNEL);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dctx);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, bus_if);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+
+	dctx->mode = 1;
+	bus_if->state = BRCMF_BUS_UP;
+	proto->query_dcmd = brcmf_fw_bounds_query_dcmd;
+	proto->pd = dctx;
+	mutex_init(&drvr->proto_block);
+	drvr->bus_if = bus_if;
+	drvr->proto = proto;
+	ifp->drvr = drvr;
+
+	memset(&survey, 0, sizeof(survey));
+	KUNIT_EXPECT_EQ(test, brcmf_dump_obss(ifp, req, &survey), -EINVAL);
+}
+
+static void brcmf_dump_station_assoclist_bounds_test(struct kunit *test)
+{
+	struct brcmf_fw_bounds_dcmd_ctx *dctx;
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_cfg80211_vif *vif;
+	struct brcmf_proto *proto;
+	struct brcmf_bus *bus_if;
+	struct wireless_dev *wdev;
+	struct net_device *ndev;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+	struct wiphy *wiphy;
+	struct station_info sinfo = {};
+	u8 mac[ETH_ALEN] = {};
+
+	dctx = kunit_kzalloc(test, sizeof(*dctx), GFP_KERNEL);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	vif = kunit_kzalloc(test, sizeof(*vif), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	bus_if = kunit_kzalloc(test, sizeof(*bus_if), GFP_KERNEL);
+	wdev = kunit_kzalloc(test, sizeof(*wdev), GFP_KERNEL);
+	ndev = kunit_kzalloc(test, ALIGN(sizeof(*ndev), NETDEV_ALIGN) + sizeof(*ifp),
+			     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dctx);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, vif);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, bus_if);
+	KUNIT_ASSERT_NOT_NULL(test, wdev);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+
+	dctx->mode = 2;
+	dctx->assoc_count = BRCMF_MAX_ASSOCLIST + 32;
+	bus_if->state = BRCMF_BUS_UP;
+	proto->query_dcmd = brcmf_fw_bounds_query_dcmd;
+	proto->pd = dctx;
+
+	drvr = wiphy_priv(wiphy);
+	mutex_init(&drvr->proto_block);
+	drvr->bus_if = bus_if;
+	drvr->proto = proto;
+	drvr->config = cfg;
+	drvr->wiphy = wiphy;
+	cfg->wiphy = wiphy;
+	cfg->pub = drvr;
+
+	ifp = netdev_priv(ndev);
+	ifp->drvr = drvr;
+	ifp->vif = vif;
+	ifp->ndev = ndev;
+	wdev->netdev = ndev;
+
+	/* Negative idx must be rejected before indexing assoclist.mac. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_dump_station(wiphy, wdev, -1, mac, &sinfo),
+			-EINVAL);
+
+	/* Oversized firmware assoclist.count must be clamped to BRCMF_MAX_ASSOCLIST. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_dump_station(wiphy, wdev, 0, mac, &sinfo),
+			-EIO);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg->assoclist.count),
+			(u32)BRCMF_MAX_ASSOCLIST);
+
+	/* Even if assoclist.count exceeds BRCMF_MAX_ASSOCLIST, idx >= max returns -ENOENT. */
+	cfg->assoclist.count = cpu_to_le32(BRCMF_MAX_ASSOCLIST + 16);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_dump_station(wiphy, wdev,
+						    BRCMF_MAX_ASSOCLIST,
+						    mac, &sinfo),
+			-ENOENT);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_dump_station(wiphy, wdev,
+						    BRCMF_MAX_ASSOCLIST + 5,
+						    mac, &sinfo),
+			-ENOENT);
+}
+
+static void brcmf_chanspec_to_channel_band_null_test(struct kunit *test)
+{
+	struct ieee80211_supported_band *band2g, *band5g;
+	struct ieee80211_channel *ch2g, *ch5g, *res;
+	struct wiphy *wiphy;
+	struct brcmu_chan ch = {};
+	u32 freq = 0;
+
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	band2g = kunit_kzalloc(test, sizeof(*band2g), GFP_KERNEL);
+	band5g = kunit_kzalloc(test, sizeof(*band5g), GFP_KERNEL);
+	ch2g = kunit_kzalloc(test, sizeof(*ch2g), GFP_KERNEL);
+	ch5g = kunit_kzalloc(test, sizeof(*ch5g), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, band2g);
+	KUNIT_ASSERT_NOT_NULL(test, band5g);
+	KUNIT_ASSERT_NOT_NULL(test, ch2g);
+	KUNIT_ASSERT_NOT_NULL(test, ch5g);
+
+	ch2g->band = NL80211_BAND_2GHZ;
+	ch2g->center_freq = 2412;
+	ch2g->hw_value = 1;
+	band2g->band = NL80211_BAND_2GHZ;
+	band2g->channels = ch2g;
+	band2g->n_channels = 1;
+
+	ch5g->band = NL80211_BAND_5GHZ;
+	ch5g->center_freq = 5180;
+	ch5g->hw_value = 36;
+	band5g->band = NL80211_BAND_5GHZ;
+	band5g->channels = ch5g;
+	band5g->n_channels = 1;
+
+	/* Dual-band 2.4/5 GHz wiphy (like BCM4378): 6 GHz band is NULL. */
+	wiphy->bands[NL80211_BAND_2GHZ] = band2g;
+	wiphy->bands[NL80211_BAND_5GHZ] = band5g;
+	wiphy->bands[NL80211_BAND_6GHZ] = NULL;
+
+	ch.band = BRCMU_CHAN_BAND_6G;
+	ch.control_ch_num = 1;
+	KUNIT_EXPECT_NULL(test,
+			  brcmf_chanspec_to_channel(wiphy, &ch,
+						    cpu_to_le16(0xe001), &freq));
+
+	/* Unknown firmware band value must return NULL instead of dereferencing 6 GHz. */
+	ch.band = 0xff;
+	ch.control_ch_num = 1;
+	KUNIT_EXPECT_NULL(test,
+			  brcmf_chanspec_to_channel(wiphy, &ch,
+						    cpu_to_le16(0xffff), &freq));
+
+	/* Valid 5 GHz channel resolves cleanly. */
+	ch.band = BRCMU_CHAN_BAND_5G;
+	ch.control_ch_num = 36;
+	res = brcmf_chanspec_to_channel(wiphy, &ch, cpu_to_le16(0xd024), &freq);
+	KUNIT_EXPECT_PTR_EQ(test, res, ch5g);
+	KUNIT_EXPECT_EQ(test, freq, 5180U);
+
+	/* Valid frequency absent from wiphy channel table returns NULL. */
+	ch.band = BRCMU_CHAN_BAND_2G;
+	ch.control_ch_num = 6;
+	KUNIT_EXPECT_NULL(test,
+			  brcmf_chanspec_to_channel(wiphy, &ch,
+						    cpu_to_le16(0x1006), &freq));
+}
+
 static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_rsn_mfp_pmkid_overflow_test),
 	KUNIT_CASE(brcmf_parse_vndr_ies_bounds_test),
@@ -12113,6 +12479,10 @@ static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_wowl_nd_results_version_test),
 	KUNIT_CASE(brcmf_owe_akm_rejected_test),
 	KUNIT_CASE(brcmf_alloc_ie_with_ssid_test),
+	KUNIT_CASE(brcmf_get_key_no_netdev_test),
+	KUNIT_CASE(brcmf_parse_dump_obss_bounds_test),
+	KUNIT_CASE(brcmf_dump_station_assoclist_bounds_test),
+	KUNIT_CASE(brcmf_chanspec_to_channel_band_null_test),
 	{}
 };
 
@@ -12125,7 +12495,7 @@ kunit_test_suites(&brcmf_escan_teardown_suite, &brcmf_ie_parse_suite,
 		  &brcmf_fwsup_roam_suite);
 #endif
 
-#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && !defined(MODULE)
+#if IS_ENABLED(CONFIG_BRCMFMAC_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 #include <kunit/test.h>
 
 struct brcmf_ps_nap_test_ctx {
@@ -12155,8 +12525,10 @@ static int brcmf_ps_nap_test_set_dcmd(struct brcmf_pub *drvr, int ifidx,
 		return 0;
 
 	nlen = strnlen(name, len);
+	if (nlen == len)
+		return 0;
 	if (nlen + 1 + sizeof(__le32) <= len)
-		val = le32_to_cpup((const __le32 *)(name + nlen + 1));
+		val = get_unaligned_le32(name + nlen + 1);
 
 	if (!strcmp(name, "bcn_li_dtim") || !strcmp(name, "pm2_bcn_sleep_ret")) {
 		if (!strcmp(name, "bcn_li_dtim") && val > 1)
@@ -12293,26 +12665,45 @@ static void brcmf_ps_nap_test_noop(struct work_struct *work)
 static void brcmf_ps_nap_tx_kick_test(struct kunit *test)
 {
 	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
+	unsigned long burst_start;
+	unsigned int i;
 
 	/* Use a no-op handler so mod_delayed_work(..., 0) cannot race assertions. */
 	INIT_DEFERRABLE_WORK(&ctx->cfg->ps_nap.work, brcmf_ps_nap_test_noop);
 
-	/* A lone unicast TX (e.g., 1 Hz keepalive) records timestamp but does not kick. */
+	/* Up to BRCMF_PS_NAP_KICK_TX_COUNT - 1 TX frames (e.g. 4-SYN probes) stay quiet. */
+	for (i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT - 1; i++) {
+		brcmf_ps_nap_tx_kick(ctx->cfg);
+		KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
+		KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->cfg->ps_nap.work));
+	}
+
+	/* In-window TX frames increment kick_tx_count without sliding last_tx. */
+	burst_start = ((jiffies ?: 1) - 2) ?: 1;
+	ctx->cfg->ps_nap.last_tx = burst_start;
+	ctx->cfg->ps_nap.kick_tx_count = 1;
+	brcmf_ps_nap_tx_kick(ctx->cfg);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.last_tx, burst_start);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.kick_tx_count, (u8)2);
+	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
+	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
+
+	/* Window expiry from the burst start resets the count to 1. */
+	ctx->cfg->ps_nap.last_tx = ((jiffies ?: 1) - (BRCMF_PS_NAP_KICK_WINDOW + 2)) ?: 1;
 	brcmf_ps_nap_tx_kick(ctx->cfg);
 	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->cfg->ps_nap.work));
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.kick_tx_count, (u8)1);
 
-	/* A second unicast TX outside the 250 ms window does not kick either. */
-	ctx->cfg->ps_nap.last_tx = (jiffies ?: 1) - (BRCMF_PS_NAP_KICK_WINDOW + 2);
-	brcmf_ps_nap_tx_kick(ctx->cfg);
-	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
-	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
-
-	/* Two unicast TX within the window wake the sampler to 200 ms, not 2000 ms. */
-	brcmf_ps_nap_tx_kick(ctx->cfg);
+	/* BRCMF_PS_NAP_KICK_TX_COUNT unicast TX within the window wake to 200 ms, not 2000 ms. */
+	ctx->cfg->ps_nap.last_tx = jiffies ?: 1;
+	ctx->cfg->ps_nap.kick_tx_count = 1;
+	for (i = 1; i < BRCMF_PS_NAP_KICK_TX_COUNT; i++)
+		brcmf_ps_nap_tx_kick(ctx->cfg);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.napping);
 	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.kicked);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.kick_tx_count, (u8)0);
 	cancel_delayed_work_sync(&ctx->cfg->ps_nap.work);
 
 	ctx->cfg->ps_nap.stamp = jiffies;
@@ -12328,11 +12719,17 @@ static void brcmf_ps_nap_tx_kick_test(struct kunit *test)
 static void brcmf_ps_nap_pause_blocks_rearm_test(struct kunit *test)
 {
 	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
+	unsigned int i;
 
 	INIT_DEFERRABLE_WORK(&ctx->cfg->ps_nap.work, brcmf_ps_nap_test_noop);
+	for (i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT - 1; i++)
+		brcmf_ps_nap_tx_kick(ctx->cfg);
+	KUNIT_EXPECT_GT(test, ctx->cfg->ps_nap.kick_tx_count, (u8)0);
+
 	brcmf_ps_nap_pause(ctx->cfg);
 	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.paused);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.napping);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.kick_tx_count, (u8)0);
 
 	/* A worker racing pause must neither re-enable napping nor requeue. */
 	brcmf_ps_nap_work(&ctx->cfg->ps_nap.work.work);
@@ -12343,14 +12740,20 @@ static void brcmf_ps_nap_pause_blocks_rearm_test(struct kunit *test)
 static void brcmf_ps_nap_stop_clears_kick_test(struct kunit *test)
 {
 	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
+	unsigned int i;
+
+	for (i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT - 1; i++)
+		brcmf_ps_nap_tx_kick(ctx->cfg);
+	KUNIT_EXPECT_GT(test, ctx->cfg->ps_nap.kick_tx_count, (u8)0);
 
 	brcmf_ps_nap_stop(ctx->cfg, true);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.napping);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.kick_tx_count, (u8)0);
 
-	/* Stopped sampler ignores subsequent TX kicks. */
-	brcmf_ps_nap_tx_kick(ctx->cfg);
-	brcmf_ps_nap_tx_kick(ctx->cfg);
+	/* Stopped sampler ignores subsequent TX kick bursts. */
+	for (i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT; i++)
+		brcmf_ps_nap_tx_kick(ctx->cfg);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->cfg->ps_nap.work));
 }
@@ -12369,4 +12772,174 @@ static struct kunit_suite brcmf_ps_nap_suite = {
 };
 
 kunit_test_suite(brcmf_ps_nap_suite);
+
+#ifdef CONFIG_PM
+struct brcmf_suspend_test_bus {
+	int wowl_calls;
+	bool wowl_enabled;
+	int dcmd_calls;
+};
+
+static void brcmf_suspend_test_noop(struct work_struct *work)
+{
+}
+
+static void brcmf_suspend_test_wowl_config(struct device *dev, bool enabled)
+{
+	struct brcmf_suspend_test_bus *state = dev_get_drvdata(dev);
+
+	state->wowl_calls++;
+	state->wowl_enabled = enabled;
+}
+
+static int brcmf_suspend_test_dcmd(struct brcmf_pub *drvr, int ifidx, uint cmd,
+				   void *buf, uint len, int *fwerr)
+{
+	struct brcmf_suspend_test_bus *state = drvr->proto->pd;
+
+	state->dcmd_calls++;
+	*fwerr = 0;
+	return -EIO;
+}
+
+struct brcmf_suspend_test_env {
+	struct brcmf_suspend_test_bus state;
+	struct brcmf_bus_ops bus_ops;
+	struct brcmf_proto proto;
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_bus *bus_if;
+	struct wiphy *wiphy;
+};
+
+static struct brcmf_suspend_test_env *
+brcmf_suspend_test_init(struct kunit *test, enum brcmf_bus_state bus_state)
+{
+	struct brcmf_suspend_test_env *env;
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_cfg80211_vif *vif;
+	struct brcmf_bus *bus_if;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+	struct net_device *ndev;
+	struct device *dev;
+	struct wiphy *wiphy;
+
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	vif = kunit_kzalloc(test, sizeof(*vif), GFP_KERNEL);
+	bus_if = kunit_kzalloc(test, sizeof(*bus_if), GFP_KERNEL);
+	ndev = kunit_kzalloc(test, ALIGN(sizeof(*ndev), NETDEV_ALIGN) + sizeof(*ifp),
+			     GFP_KERNEL);
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, vif);
+	KUNIT_ASSERT_NOT_NULL(test, bus_if);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+
+	env->state.wowl_enabled = true;
+	env->bus_ops.wowl_config = brcmf_suspend_test_wowl_config;
+	env->proto.set_dcmd = brcmf_suspend_test_dcmd;
+	env->proto.query_dcmd = brcmf_suspend_test_dcmd;
+	env->proto.pd = &env->state;
+	env->cfg = cfg;
+	env->bus_if = bus_if;
+	env->wiphy = wiphy;
+
+	dev_set_drvdata(dev, &env->state);
+	bus_if->dev = dev;
+	bus_if->ops = &env->bus_ops;
+	bus_if->state = bus_state;
+
+	drvr = wiphy_priv(wiphy);
+	mutex_init(&drvr->proto_block);
+	drvr->bus_if = bus_if;
+	drvr->proto = &env->proto;
+	drvr->config = cfg;
+	drvr->wiphy = wiphy;
+
+	ifp = netdev_priv(ndev);
+	ifp->drvr = drvr;
+	ifp->vif = vif;
+	ifp->ndev = ndev;
+	drvr->if2bss[0] = 0;
+	drvr->iflist[0] = ifp;
+	set_bit(BRCMF_VIF_STATUS_READY, &vif->sme_state);
+
+	cfg->wiphy = wiphy;
+	cfg->pub = drvr;
+	INIT_LIST_HEAD(&cfg->vif_list);
+	list_add(&vif->list, &cfg->vif_list);
+	INIT_DEFERRABLE_WORK(&cfg->ps_nap.work, brcmf_suspend_test_noop);
+	mutex_init(&cfg->ps_nap.lock);
+	spin_lock_init(&cfg->ps_nap.kick_lock);
+
+	return env;
+}
+
+static void brcmf_cfg80211_suspend_bus_down_test(struct kunit *test)
+{
+	struct brcmf_suspend_test_env *env =
+		brcmf_suspend_test_init(test, BRCMF_BUS_DOWN);
+	struct cfg80211_wowlan wowl = { .any = true };
+	struct brcmf_cfg80211_info *cfg = env->cfg;
+
+	/* With bus down, WoWLAN must be refused without firmware commands. */
+	set_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status);
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_suspend(env->wiphy, &wowl), 1);
+	KUNIT_EXPECT_EQ(test, env->state.wowl_calls, 1);
+	KUNIT_EXPECT_FALSE(test, env->state.wowl_enabled);
+	KUNIT_EXPECT_EQ(test, env->state.dcmd_calls, 0);
+	KUNIT_EXPECT_EQ(test, cfg->scan_status, 0UL);
+	KUNIT_EXPECT_FALSE(test, cfg->suspended);
+
+	/* The non-WoWLAN pass succeeds without touching dead firmware. */
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_suspend(env->wiphy, NULL), 0);
+	KUNIT_EXPECT_EQ(test, env->state.wowl_calls, 2);
+	KUNIT_EXPECT_FALSE(test, env->state.wowl_enabled);
+	KUNIT_EXPECT_EQ(test, env->state.dcmd_calls, 0);
+	KUNIT_EXPECT_TRUE(test, cfg->suspended);
+}
+
+static void brcmf_cfg80211_resume_wowl_bus_down_test(struct kunit *test)
+{
+	struct brcmf_suspend_test_env *env =
+		brcmf_suspend_test_init(test, BRCMF_BUS_DOWN);
+	struct brcmf_cfg80211_info *cfg = env->cfg;
+
+	/* A device lost in a WoWLAN sleep is reported, and the state cleared. */
+	cfg->wowl.active = true;
+	cfg->suspended = true;
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_resume(env->wiphy), -ENODEV);
+	KUNIT_EXPECT_EQ(test, env->state.dcmd_calls, 0);
+	KUNIT_EXPECT_FALSE(test, env->state.wowl_enabled);
+	KUNIT_EXPECT_FALSE(test, cfg->wowl.active);
+	KUNIT_EXPECT_FALSE(test, cfg->suspended);
+
+	/* With the bus up, a failing command alone is still no resume error. */
+	env->bus_if->state = BRCMF_BUS_UP;
+	cfg->wowl.active = true;
+	cfg->suspended = true;
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_resume(env->wiphy), 0);
+	KUNIT_EXPECT_GT(test, env->state.dcmd_calls, 0);
+	KUNIT_EXPECT_FALSE(test, cfg->wowl.active);
+	KUNIT_EXPECT_FALSE(test, cfg->suspended);
+}
+
+static struct kunit_case brcmf_suspend_cases[] = {
+	KUNIT_CASE(brcmf_cfg80211_suspend_bus_down_test),
+	KUNIT_CASE(brcmf_cfg80211_resume_wowl_bus_down_test),
+	{}
+};
+
+static struct kunit_suite brcmf_suspend_suite = {
+	.name = "brcmfmac-suspend",
+	.test_cases = brcmf_suspend_cases,
+};
+
+kunit_test_suite(brcmf_suspend_suite);
+#endif
 #endif

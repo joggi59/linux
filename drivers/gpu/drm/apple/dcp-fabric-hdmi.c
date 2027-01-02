@@ -321,9 +321,14 @@ void dcp_fabric_release_fixed_xbar_idle(struct apple_dcp *dcp)
 	dcp->fixed_route_selected = false;
 }
 
+/* HPD has settled low. The pipeline may have gone to a Type-C display since. */
 void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_typec_fabric_lock);
+	if (dcp->active_typec_route || !dcp->connector || !READ_ONCE(dcp->connector->connected))
+		return;
+	dev_info(dcp->dev, "HDMI display unplugged\n");
+	dcp_hdmi_disconnect(dcp);
 	dcp_fabric_hdmi_unplugged_locked(dcp);
 }
 
@@ -400,6 +405,7 @@ void dcp_hdmi_settle_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
 					     struct apple_dcp, hdmi_settle_wq);
+	struct apple_connector *connector = dcp->fixed_connector;
 	unsigned long flags;
 	u64 generation;
 	bool available;
@@ -419,6 +425,17 @@ void dcp_hdmi_settle_work(struct work_struct *work)
 	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	available = dcp_fabric_presence_expire(&dcp->hdmi_presence, generation,
 					       level > 0, jiffies);
+	/*
+	 * HPD stayed low, but DRM still shows the display: its unplug is held
+	 * (dcp_hdmi_hold_unplug()), or the firmware reports it only later. The pipeline is
+	 * not free before that, and it is offered once. So settle again, which also gives
+	 * the desktop the time to let the CRTC go.
+	 */
+	if (available && connector && READ_ONCE(connector->connected)) {
+		dcp_fabric_presence_edge(&dcp->hdmi_presence, jiffies,
+					 msecs_to_jiffies(DCP_HDMI_HOLD_MS));
+		available = false;
+	}
 	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	dcp_hdmi_schedule(dcp);
 	/* Notify direct ports once when HDMI capacity becomes available. */
@@ -515,8 +532,9 @@ static bool dcp_hdmi_converter_set(struct apple_dcp *dcp, bool on)
 
 /*
  * Power the converter down for a firmware-driven sleep and record it as off,
- * so the connect on resume knows the converter is cold-booting and skips the
- * 2 s wait for link configuration.
+ * so the connect on resume knows the converter is cold-booting. On the 13.5
+ * line that connect skips the 2 s wait for link configuration, on firmware 27
+ * it keeps the port when the wait ends without one.
  */
 void dcp_fabric_hdmi_converter_sleep_off(struct apple_dcp *dcp)
 {
@@ -631,6 +649,17 @@ void dcp_hdmi_converter_off_work(struct work_struct *work)
 	if (dcp_hdmi_converter_down(dcp))
 		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
 	dcp_ext_idle_kick(dcp);
+}
+
+/*
+ * Masking the GPIO during sleep can lose a rising edge. Once the IRQ is
+ * enabled again, let its thread recheck the level and take the usual
+ * fabric lock before connecting a newly attached sink.
+ */
+void dcp_hdmi_replay_plug(struct apple_dcp *dcp)
+{
+	if (!READ_ONCE(dcp->dptxport[0].connected) && dcp_hdmi_port_attached(dcp))
+		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
 }
 
 /* Caller enables the HPD IRQ first; a later edge invalidates this sample. */
@@ -844,6 +873,7 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 {
 	struct apple_dcp *dcp = ctx;
 
+	dcp_hdmi_connect_retry_cancel(dcp);
 	/* The converter starts its HDMI link again after HPD comes back. */
 	if (!high) {
 		WRITE_ONCE(dcp->hdmi_link_settled, false);
@@ -1029,6 +1059,10 @@ static void dcp_reclaim_lost(void *data)
 
 	if (ctx->slot.connector)
 		dcp_route_failure_notify(ctx->slot.connector);
+	/* The attempt to restore the old route disconnected the HDMI display. */
+	WRITE_ONCE(ctx->from->typec_follow_retiring, false);
+	if (dcp_hdmi_port_attached(ctx->from))
+		dcp_hdmi_connect_fixed(ctx->from);
 }
 
 static const struct dcp_fabric_reclaim_ops dcp_reclaim_ops = {
@@ -1134,36 +1168,43 @@ void dcp_typec_hdmi_reclaim_work(struct work_struct *work)
 }
 
 /*
- * The bounded retry of a native external pipe, for its HDMI output: the
- * display is attached, but its link did not come up. Set the output up
- * again, in case the PHY or crossbar lost their setup, and connect again.
+ * The bounded retry of an HDMI output whose display is attached but whose
+ * link did not come up. Set the output up again, in case the PHY or crossbar
+ * lost their setup, and connect again.
  */
-void dcp_fabric_hdmi_retry(struct apple_dcp *dcp)
+int dcp_fabric_hdmi_retry(struct apple_dcp *dcp)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_hdmi_retry, dcp);
+
 	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->external_native && dcp->hdmi_connect_retry_ready &&
+	    atomic_read(&dcp->hdmi_connect_retry_gen) !=
+	    READ_ONCE(dcp->hdmi_connect_retry_epoch))
+		return -ECANCELED;
 	if (dcp->active_typec_route || gpiod_get_value_cansleep(dcp->hdmi_hpd) <= 0) {
 		dev_info(dcp->dev, "display retry: the HDMI port has no display any more\n");
-		return;
+		return -ENODEV;
 	}
 	dev_info(dcp->dev, "display retry: connecting the HDMI display again\n");
 	ret = dcp_fabric_pmp_assert(dcp, "HDMI connect");
 	if (ret) {
 		dcp_hdmi_connect_failed(dcp, ret);
-		return;
+		return ret;
 	}
 	/* Releases a half-made connection; a no-op otherwise. */
 	ret = dcp_dptx_disconnect(dcp, 0);
 	if (ret) {
 		dcp_hdmi_connect_failed(dcp, ret);
-		return;
+		return ret;
 	}
 	dcp_fixed_hdmi_reinit_locked(dcp, "its display link did not come up");
 	ret = dcp_fixed_output_select(dcp);
 	if (!ret)
 		ret = dcp_dptx_connect(dcp, 0);
 	dcp_hdmi_connect_failed(dcp, ret);
+	return ret;
 }
 
 static const struct dcp_fabric_hdmi_ops dcp_hdmi_ops = {

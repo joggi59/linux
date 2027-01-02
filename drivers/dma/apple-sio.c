@@ -2777,6 +2777,54 @@ static int sio_send_v9_dt_params(struct sio_data *sio, const __be32 *params,
 	return 0;
 }
 
+static int sio_rtkit_boot(struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_rtkit_boot, sio);
+	return apple_rtkit_boot(sio->rtk);
+}
+
+static void sio_mailbox_off(struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_mailbox_off, sio);
+	apple_rtkit_mailbox_off(sio->rtk);
+}
+
+static int sio_halt_cpu(struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_halt_cpu, sio);
+	sio_mailbox_off(sio);
+	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
+	       sio->base + REG_CPU_CONTROL);
+	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
+	       sio->base + REG_CPU_CONTROL);
+	return (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) ? -EBUSY : 0;
+}
+
+static int sio_boot_cpu(struct sio_data *sio)
+{
+	int err;
+
+	writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
+	err = sio_rtkit_boot(sio);
+	if (err) {
+		if (sio_halt_cpu(sio)) {
+			dev_err(sio->dev,
+				"SIO CPU did not halt after failed boot; retaining DMA buffers\n");
+			sio->rtk_shutdown_failed = true;
+		}
+		return err;
+	}
+
+	return 0;
+}
+
+static __maybe_unused int sio_rtkit_power_cycled_return(struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_rtkit_power_cycled_return, sio);
+	return apple_rtkit_power_cycled_return(sio->rtk,
+					       sio->base + REG_CPU_CONTROL);
+}
+
 static int sio_rtkit_shutdown(struct sio_data *sio)
 {
 	KUNIT_STATIC_STUB_REDIRECT(sio_rtkit_shutdown, sio);
@@ -3176,9 +3224,7 @@ static int sio_probe(struct platform_device *pdev)
 		vchan_init(&siochan->vc, dma);
 	}
 
-	writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
-
-	err = apple_rtkit_boot(sio->rtk);
+	err = sio_boot_cpu(sio);
 	if (err) {
 		dev_err_probe(&pdev->dev, err, "SIO did not boot\n");
 		goto err_rpm_put;
@@ -3376,15 +3422,6 @@ static bool sio_chan_busy(struct sio_chan *siochan)
 	return busy;
 }
 
-static __maybe_unused void sio_halt_cpu(struct sio_data *sio)
-{
-	apple_rtkit_mailbox_off(sio->rtk);
-	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
-	       sio->base + REG_CPU_CONTROL);
-	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
-	       sio->base + REG_CPU_CONTROL);
-}
-
 /*
  * Whether a tag still waits for its reply. One kept for a call that timed out
  * (stale) does not: runtime suspend stops the firmware, and its resume
@@ -3403,6 +3440,13 @@ static bool sio_tags_live(struct sio_data *sio)
 	return live;
 }
 
+static __maybe_unused int sio_resume(struct device *dev);
+
+/*
+ * After an error other than -EBUSY or -EAGAIN, runtime PM refuses every later resume, and
+ * after any error the device stays active. So a firmware that did not stop returns -EBUSY,
+ * and one that is gone is restarted here, as no runtime resume follows to do it.
+ */
 static __maybe_unused int sio_suspend(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
@@ -3422,24 +3466,33 @@ static __maybe_unused int sio_suspend(struct device *dev)
 	if (sio_tags_live(sio))
 		return -EBUSY;
 
+	/* An earlier restart failed: there is no firmware to stop. */
+	if (READ_ONCE(sio->rtk_unavailable))
+		goto restart;
+
 	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
 	if (ret) {
 		dev_err(dev, "firmware did not stop for runtime suspend: %d\n", ret);
-		if (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {
-			dev_err(dev, "firmware did not come back\n");
-			/*
-			 * Runtime PM returns dev to RPM_ACTIVE on suspend error:
-			 * keep admission closed until RTKit restarts cleanly.
-			 */
-			WRITE_ONCE(sio->rtk_unavailable, true);
-		}
-		return ret;
+		/* A crashed firmware takes no message, but still counts as on there. */
+		if (!apple_rtkit_is_crashed(sio->rtk) &&
+		    !apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))
+			return -EBUSY;
+		dev_err(dev, "firmware did not come back\n");
+		/* Keep admission closed until RTKit restarts cleanly. */
+		WRITE_ONCE(sio->rtk_unavailable, true);
+		goto restart;
 	}
 	WRITE_ONCE(sio->rpm_stopped, true);
 	if (sio->commit_registered || sio->commit_stop_registered)
 		apple_sleep_coproc_set_quiesced(dev);
 
 	return 0;
+
+restart:
+	/* As after a clean stop: CPU halted, mailbox off, and no channel in use. */
+	sio_halt_cpu(sio);
+	sio_resume(dev);
+	return -EBUSY;
 }
 
 static __maybe_unused int sio_resume(struct device *dev)
@@ -3464,12 +3517,17 @@ static __maybe_unused int sio_resume(struct device *dev)
 		dev_err(dev, "engine reset before runtime resume failed: %d\n", ret);
 		return ret;
 	}
-	ret = apple_rtkit_power_cycled_return(sio->rtk, sio->base + REG_CPU_CONTROL);
+	ret = sio_rtkit_power_cycled_return(sio);
 	if (ret) {
-		sio_halt_cpu(sio);
+		if (sio_halt_cpu(sio)) {
+			dev_err(dev,
+				"SIO CPU did not halt after failed runtime resume; retaining DMA buffers\n");
+			sio->rtk_shutdown_failed = true;
+		}
 		dev_err(dev, "firmware did not come back from runtime suspend: %d\n", ret);
 		return ret;
 	}
+	sio->rtk_shutdown_failed = false;
 	/* Restarted from reset: no late reply comes for a timed-out call. */
 	sio_release_stale(sio);
 	WRITE_ONCE(sio->rpm_stopped, false);
@@ -3796,21 +3854,6 @@ static __maybe_unused int sio_hib_freeze(struct device *dev)
 	return 0;
 }
 
-static __maybe_unused void sio_restore_mailbox_off(struct sio_data *sio)
-{
-	KUNIT_STATIC_STUB_REDIRECT(sio_restore_mailbox_off, sio);
-	apple_rtkit_mailbox_off(sio->rtk);
-}
-
-static __maybe_unused void sio_restore_halt_cpu(struct sio_data *sio)
-{
-	sio_restore_mailbox_off(sio);
-	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
-	       sio->base + REG_CPU_CONTROL);
-	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
-	       sio->base + REG_CPU_CONTROL);
-}
-
 /*
  * On the restored kernel: the firmware boots again on this kernel's buffers, once. The image holds
  * the mailbox and runtime PM state of the firmware that ran when it was taken: the mailbox goes
@@ -3836,7 +3879,7 @@ static __maybe_unused int sio_restore(struct device *dev)
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
-	sio_restore_mailbox_off(sio);
+	sio_mailbox_off(sio);
 	if (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) {
 		WRITE_ONCE(sio->hib_fw_running, true);
 		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
@@ -3847,8 +3890,7 @@ static __maybe_unused int sio_restore(struct device *dev)
 	}
 	ret = sio_restart_after_restore(sio);
 	if (ret) {
-		sio_restore_halt_cpu(sio);
-		if (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) {
+		if (sio_halt_cpu(sio)) {
 			dev_err(dev, "SIO CPU did not halt after failed restore; retaining DMA buffers\n");
 			sio->rtk_shutdown_failed = true;
 			WRITE_ONCE(sio->hib_fw_running, true);

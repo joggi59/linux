@@ -47,13 +47,13 @@ if '--ignore-replug' in sys.argv:
            "\t      false) && conn->state)")
 
 # Who ends a display (its CRTC is released) and who only its link. A new caller has to choose.
-ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply',
+ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare',
+        'dcp_typec_hpd_low_locked', 'dcp_typec_route_apply',
         'dcp_hybrid_work', 'dcp_tb_release_locked', 'dcp_typec_pipeline_changed'}
 KEEPS = {'dcp_dptx_sink_irq', 'dcp_sink_irq_drop', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
          'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',
          'dcp_rebalance_deactivate', 'dcp_tb_release_locked', 'dcp_typec_route_unregister',
-         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_test_link',
-         'dcp_typec_clamshell_move'}
+         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_clamshell_move'}
 for f, text in src.items():
     starts = [(m.start(), m.group(1))
               for m in re.finditer(r'^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\n\{', text, re.M)]
@@ -239,11 +239,12 @@ static void dcp_notify_hotplug(struct apple_connector *c) { (void)c; hotplugs++;
 static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
 static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
+static inline void dcp_peer_display_left_v27(struct apple_dcp *d) { (void)d; }
 static bool dcp_is_t8132_ext(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_typec_sessionless(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_sink_metadata(struct apple_dcp *d) { (void)d; return false; }
 static void dcp_desktop_metadata_new_sink(struct apple_dcp *d) { (void)d; }
-static void dcp_mode_invalidate(void *s) { (void)s; }
+static void dcp_mode_disconnect(void *s, bool *connected) { (void)s; *connected = false; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool on)
 { (void)d; (void)g; (void)on; }
 static void iomfb_m4_ext_relink_lost(struct apple_dcp *d) { (void)d; }

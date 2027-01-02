@@ -37,7 +37,7 @@ static int centauri_status_show(struct seq_file *s, void *unused)
 	mutex_lock(&c->boot_lock);
 	seq_printf(s, "pci=%s vendor=%04x device=%04x\n",
 		   pci_name(c->pdev), c->pdev->vendor, c->pdev->device);
-	if (c->link_ready)
+	if (c->link_ready && !pci_dev_is_disconnected(c->pdev))
 		seq_printf(s, "bar0_size=%pa exec_stage=%#x\n", &c->size,
 			   readl(c->bar + c->stage_offset));
 	else
@@ -49,6 +49,13 @@ static int centauri_status_show(struct seq_file *s, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(centauri_status);
+
+static void centauri_free_image(struct centauri *c)
+{
+	if (c->firmware)
+		dma_free_coherent(&c->pdev->dev, c->firmware_size, c->firmware, c->firmware_dma);
+	c->firmware = NULL;
+}
 
 /* Returns false, with the buffers kept, if the N1's DMA could not be stopped. */
 static bool centauri_free_boot(struct centauri *c)
@@ -70,13 +77,13 @@ static bool centauri_free_boot(struct centauri *c)
 		return false;
 	}
 	centauri_free_ipc(c);
-	if (c->firmware)
-		dma_free_coherent(dev, c->firmware_size, c->firmware, c->firmware_dma);
+	centauri_free_image(c);
 	if (c->descriptor)
 		dma_free_coherent(dev, SZ_16K, c->descriptor, c->descriptor_dma);
 	if (c->msi_page)
 		dma_free_coherent(dev, SZ_16K, c->msi_page, c->msi_dma);
-	c->firmware = c->descriptor = c->msi_page = NULL;
+	c->descriptor = NULL;
+	c->msi_page = NULL;
 	return true;
 }
 
@@ -131,7 +138,7 @@ static int centauri_rom_boot(struct centauri *c)
 		return -ENODEV;
 	if (!c->link_ready || c->boot_attempted)
 		return -EBUSY;
-	stage = readl(c->bar + 0x8000);
+	stage = centauri_stage(c);
 	if (stage != 0 && stage != 4 && stage != 1)
 		return -EBUSY;
 	ret = centauri_request_firmware(dev, board, &fw, &fw_name);
@@ -201,7 +208,10 @@ static int centauri_rom_boot(struct centauri *c)
 	dma_rmb();
 	dev_info(dev, "ROM firmware result: response=%#x stage=%#x mailbox=%#x poll=%d\n",
 		 c->image_response, stage, READ_ONCE(*(u32 *)c->msi_page), ret);
-	/* Keep DMA buffers owned until device removal, even on timeout. */
+	/*
+	 * Keep the DMA buffers, even on timeout: the image until all three functions run
+	 * (centauri_attach_beta()), the others until device removal.
+	 */
 	if (!ret && stage != 4)
 		ret = -EIO;
 	goto release;
@@ -213,11 +223,25 @@ release:
 }
 
 /*
+ * A chip that is still in its ROM takes the image as it is, like at probe. That is its state
+ * after a cold hibernation restore, unless the boot that loaded the image started it. A reset
+ * would add nothing, and it takes the link down and needs a working SMC to bring it back. If
+ * the boot from there failed (restart_failed), the next try does the full reset.
+ */
+static bool centauri_recover_from_rom(const struct centauri *c, u32 stage)
+{
+	return stage == 0 && !c->restart_failed;
+}
+
+/*
  * Restart the N1 from a running or stopped firmware, without the bootloader: release
  * everything the firmware could write to, then a port cycle with the SMC warm reset
  * (PERST# alone leaves the firmware running), which leaves the chip in its ROM (stage 0),
  * then the boot steps 1-3 as at probe. btcentauri is released first: it drives function 2
  * over the IPC that is freed here.
+ *
+ * If the host has given up the port, which it does for good when the port is not back after a
+ * sleep, this only takes Wi-Fi and Bluetooth down.
  *
  * Not safe against function 0 being removed under the PCI rescan lock (sysfs remove, host
  * unbind, hot unplug) while a restart runs: remove waits for the restart, which waits for the
@@ -226,9 +250,11 @@ release:
 static int centauri_recover(struct centauri *c)
 {
 	struct device *dev = &c->pdev->dev;
-	u32 stage = readl(c->bar + 0x8000);
+	u32 stage = centauri_stage(c);
+	bool from_rom = centauri_recover_from_rom(c, stage);
 	struct pci_dev *beta;
 	int ret, reset_ret, i;
+	bool freed;
 
 	if (!c->warm_reset)
 		return -EOPNOTSUPP;
@@ -242,8 +268,14 @@ static int centauri_recover(struct centauri *c)
 	pci_dev_put(beta);
 	/* Old Beta instance is now unbound; drop any stale fault it reported. */
 	WRITE_ONCE(c->beta_fault, false);
+	freed = centauri_free_boot(c);
+	if (pci_dev_is_disconnected(c->pdev)) {
+		/* Nothing brings the link back, so there is no other try. */
+		c->link_ready = false;
+		return -ENODEV;
+	}
 	/* Nothing is reset while the firmware's buffers are still its own. */
-	if (!centauri_free_boot(c))
+	if (!freed)
 		return -EBUSY;
 	/*
 	 * Take the link out of ASPM L1/L1SS before removing sibling functions
@@ -267,6 +299,10 @@ static int centauri_recover(struct centauri *c)
 	pci_unlock_rescan_remove();
 	c->boot_attempted = false;
 	c->image_response = 0;
+	if (from_rom) {
+		dev_info(dev, "recovery: still in ROM, no warm reset needed\n");
+		goto boot;
+	}
 	c->link_ready = false;
 	ret = centauri_port_cycle(c, &reset_ret);
 	if (ret) {
@@ -282,6 +318,7 @@ static int centauri_recover(struct centauri *c)
 	dev_info(dev, "recovery: stage %#x after the warm reset\n", stage);
 	if (stage != 0)
 		return -EIO;
+boot:
 	/* Returns once the ROM reports the image loaded (stage 4), as the boot step does. */
 	ret = centauri_rom_boot(c);
 	if (ret) {
@@ -466,6 +503,12 @@ static int centauri_pm_notify(struct notifier_block *nb, unsigned long action,
 	return NOTIFY_DONE;
 }
 
+/* False once a stopped firmware stays stopped: no warm reset, or the restart limit is reached. */
+bool centauri_can_restart(struct centauri *c)
+{
+	return c->warm_reset && !READ_ONCE(c->recover_gave_up);
+}
+
 /*
  * The Wi-Fi code saw a sign of a stopped firmware: an Alpha execution stage other than 2,
  * a command ring the firmware no longer drains, or a command timeout. The worker looks
@@ -473,7 +516,7 @@ static int centauri_pm_notify(struct notifier_block *nb, unsigned long action,
  */
 void centauri_recovery_request(struct centauri *c, const char *why)
 {
-	if (!c->warm_reset || READ_ONCE(c->removing) || READ_ONCE(c->recover_gave_up))
+	if (!centauri_can_restart(c) || READ_ONCE(c->removing))
 		return;
 	if (centauri_queue_recovery(c, 2 * HZ) && c->pdev)
 		dev_warn(&c->pdev->dev, "firmware fault (%s); checking again in 2 s\n", why);
@@ -517,7 +560,7 @@ static bool centauri_beta_up(struct centauri *c)
 	bool up;
 
 	mutex_lock(&c->boot_lock);
-	up = READ_ONCE(c->removing) || centauri_beta_running(c);
+	up = READ_ONCE(c->removing) || centauri_beta_unowned(c);
 	mutex_unlock(&c->boot_lock);
 	return up;
 }
@@ -545,6 +588,15 @@ static int centauri_attach_beta(struct centauri *c)
 			ret = READ_ONCE(c->removing) ? -ENODEV : device_attach(&beta->dev);
 	}
 	pci_dev_put(beta);
+	/*
+	 * The chip reads the image for the ROM boot and for the IPC start. Beta's firmware comes
+	 * up last. Once it runs, with or without a driver, nothing reads the image any more, and
+	 * a restart requests the file again.
+	 */
+	mutex_lock(&c->boot_lock);
+	if (!READ_ONCE(c->removing) && centauri_beta_running(c))
+		centauri_free_image(c);
+	mutex_unlock(&c->boot_lock);
 	return ret;
 }
 
@@ -648,7 +700,7 @@ static int centauri_boot_step(struct centauri *c, u32 value)
 			c->restart_failed = false;
 			memset(c->recover_at, 0, sizeof(c->recover_at));
 		}
-	} else if (!c->firmware || !c->link_ready || readl(c->bar + 0x8000) != 4) {
+	} else if (!c->firmware || !c->link_ready || centauri_stage(c) != 4) {
 		ret = -EBUSY;
 	} else {
 		c->link_ready = false;
@@ -734,7 +786,7 @@ static void centauri_boot_worker(struct work_struct *work)
 	if (READ_ONCE(c->removing))
 		goto out;
 	dev = &c->pdev->dev;
-	stage = readl(c->bar + 0x8000);
+	stage = centauri_stage(c);
 	if (centauri_stage_needs_warm_reset(stage)) {
 		if (!c->warm_reset) {
 			dev_err(dev, "autoboot: firmware already at stage %#x and warm reset unavailable\n",
@@ -826,6 +878,10 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	void *page;
 	int ret;
 	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
+
+	/* Loaded again behind a port that its host has given up: nothing may read the chip. */
+	if (pci_dev_is_disconnected(pdev))
+		return -ENODEV;
 
 	/* The T6050 transport owns every function behind an adopted host. */
 	if (bridge && bridge->dev.parent &&

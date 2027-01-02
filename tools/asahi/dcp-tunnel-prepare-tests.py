@@ -213,6 +213,7 @@ HARNESS = r'''
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -266,8 +267,8 @@ struct apple_dcp_typec_route;
 struct apple_dcp {
 	void *dev;
 	int fw_compat;
-	bool clamshell;
-	struct mutex tb_lock;
+	bool clamshell, typec_follow_retiring;
+	struct mutex tb_lock, hpd_mutex;
 	struct phy *phy;
 	struct mux_control *xbar;
 	struct mux_control *fixed_xbar;
@@ -485,7 +486,8 @@ static int iomfb_m4_ext_idle_wake(struct apple_dcp *dcp)
 static void iomfb_m4_ext_idle_release(struct apple_dcp *dcp)
 { (void)dcp; }
 static void dcp_peer_release_26_6(struct apple_dcp *dcp) { (void)dcp; }
-static void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why) { (void)dcp; (void)why; }
+/* The HDMI display leaves before any step leads its pipeline elsewhere. */
+static void dcp_hdmi_leave_pipeline(struct apple_dcp *dcp) { (void)dcp; assert(!trace_n); }
 static void dcp_modes_begin_attachment(struct apple_dcp *dcp)
 { (void)dcp; record(EV_COMMIT_MODES); }
 static void apple_connector_edid_set_live(struct apple_connector *c, bool live)
@@ -533,6 +535,8 @@ static int mux_control_select(struct mux_control *mux, int state)
 
 static int mux_control_try_select(struct mux_control *mux, int state)
 {
+	/* Nobody connects a display or releases one while the pipeline changes hands. */
+	assert(active_dcp->typec_follow_retiring && !active_dcp->hpd_mutex.held);
 	record(EV_TRY_SELECT);
 	if (mock_try_select_ret)
 		return mock_try_select_ret;
